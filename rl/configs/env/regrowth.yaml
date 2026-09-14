@@ -1,0 +1,13 @@
+# @package env
+# Renewable gold (assets/world/config_regrowth.ron): logistic regrowth per region,
+# 4000-tick episodes, 16-tick Wait option. `stage` only labels the run directory.
+
+stage: 1
+n_envs: 128
+
+seed: null
+world_config: assets/world/config_regrowth.ron
+max_episode_steps: null
+
+normalize_obs: false
+normalize_reward: true

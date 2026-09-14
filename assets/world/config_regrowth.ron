@@ -1,0 +1,32 @@
+// Renewable gold — the first v2 experiment (plan.md): does the agent learn not to
+// overharvest? Stage-1 map (open 50×50, gold only) with per-region logistic regrowth.
+//
+// Each of the 9 map regions regrows gold with probability rate·s·(1 − s/capacity) per
+// tick; a region emptied to 0 stays dead. Parameters from the 2026-09-14 bot sweep
+// (128 maps per cell): with capacity 10, rate 0.004 and 4000-tick episodes the greedy
+// bot scores 143 and empties 8.2/9 regions, while a bot that leaves 3 pieces per region
+// scores 193 (+35%) and empties none — reserve 0/3/8 → 143/193/146, an interior
+// optimum. At 2000 ticks the best reserve gains only ~4%: sustainability pays only
+// over a long enough horizon.
+(
+    width:  50,
+    height: 50,
+    match_duration_ticks: 4000,
+
+    obstacles: ( density: 0.0, profile: None ),
+
+    item_density: (
+        gold: 1.5, // unused for gold while gold_regrowth is set
+        gold_clustering: ( clustered_fraction: 0.7, clump_size: (2, 3), radius: 1 ),
+    ),
+
+    gold_regrowth: Some(( capacity: 10, rate: 0.004, initial_fill: (0.6, 1.0) )),
+
+    // Waiting must be a real option: an agent carrying nothing would otherwise only
+    // have region actions, i.e. be forced to harvest. A Wait lasts 16 ticks.
+    wait_only_when_idle: false,
+    wait_ticks: 16,
+
+    // option_gamma must equal ppo.gamma (asserted at startup) — varied in the experiment.
+    reward: ( tick: -0.0005, pickup: 0.5, deposit: 5.0, wall_hit: -0.01, option_gamma: 0.995 ),
+)
