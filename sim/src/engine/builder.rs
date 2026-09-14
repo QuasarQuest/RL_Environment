@@ -18,7 +18,7 @@ use rustc_hash::FxHashSet;
 use crate::config;
 use crate::entity::{AgentState, ItemState};
 use crate::entity::item::ItemKind;
-use crate::engine::spawner;
+use crate::engine::{regrowth, spawner};
 use crate::world::{
     config::{WorldConfig, SPAWN_POCKET_RADIUS},
     coords::GridPos,
@@ -183,7 +183,17 @@ fn spawn_items(cfg: &WorldConfig, grid: &Grid, spawn_positions: &[GridPos], rng:
     // kind lets kinds overlap in candidate space without colliding (swap_remove
     // would be O(n²)); duplicates across kinds are avoided by skipping taken tiles.
     let mut taken: FxHashSet<GridPos> = FxHashSet::default();
+    // Renewable gold: per-region stocks (engine/regrowth.rs) instead of a map-wide density.
+    if let Some(rg) = &cfg.gold_regrowth {
+        for gold in regrowth::place_initial(rg, grid, &blocked, rng) {
+            taken.insert(gold.pos);
+            items.push(gold);
+        }
+    }
     for ic in &item_cfgs {
+        if ic.kind == ItemKind::Gold && cfg.gold_regrowth.is_some() {
+            continue;
+        }
         let target = (ic.max_on_map / 2).max(1);
         if ic.kind == ItemKind::Gold && cfg.item_density.gold_clustering.enabled() {
             place_gold_clustered(&mut items, target, &free_set, &mut taken, cfg, rng);

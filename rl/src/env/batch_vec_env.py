@@ -118,6 +118,8 @@ class BatchVecEnv(VecEnv):
         self._dones = np.zeros(n_envs, dtype=bool)
         self._masks = np.zeros((n_envs, ACTION_SIZE), dtype=bool)
         self._scores = np.zeros(n_envs, dtype=np.uint32)
+        self._collapsed = np.zeros(n_envs, dtype=np.uint32)
+        self._stock = np.zeros(n_envs, dtype=np.uint32)
 
         self._pending_actions: np.ndarray | None = None
 
@@ -203,6 +205,9 @@ class BatchVecEnv(VecEnv):
 
         infos: list[dict[str, Any]] = [{} for _ in range(self.num_envs)]
         done_idx = np.flatnonzero(dones)
+        if len(done_idx) > 0:
+            # Renewable-gold episode stats (all zero collapse counts without regrowth).
+            self._batch.regrowth_stats_into(self._collapsed, self._stock)
         for i in done_idx:
             infos[i]["terminal_observation"] = obs[i].copy()
             # Every episode end is a match-timer truncation (see module docstring),
@@ -215,6 +220,8 @@ class BatchVecEnv(VecEnv):
             }
             # True score, written by Rust in the same step call (before the reset below).
             infos[i]["score"] = float(self._scores[i])
+            infos[i]["collapsed_regions"] = int(self._collapsed[i])
+            infos[i]["gold_stock"] = int(self._stock[i])
 
             self._ep_rewards[i] = 0.0
             self._ep_lengths[i] = 0

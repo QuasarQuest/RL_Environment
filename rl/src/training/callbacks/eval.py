@@ -112,6 +112,8 @@ class BatchedEvalCallback(BaseCallback):
         self.logger.record("eval/score_deterministic", deterministic.mean_score)
         if self._greedy is not None:
             self.logger.record("eval/score_greedy", self._greedy.mean_score)
+        self.logger.record("eval/collapsed_regions_sampled", float(sampled.collapsed.mean()))
+        self.logger.record("eval/gold_stock_sampled", float(sampled.stock.mean()))
         self.logger.record("eval/mean_reward", float(sampled.rewards.mean()))
         self.logger.record("eval/mean_ep_length", float(sampled.lengths.mean()))
 

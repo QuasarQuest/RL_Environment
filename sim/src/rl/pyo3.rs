@@ -217,12 +217,27 @@ impl PyBatchEnv {
 
     /// Greedy baseline bot's action per env, written into `out` (uint32 (n,)). Same
     /// option space and masks as the RL policy — see sim/src/engine/greedy.rs.
-    pub fn greedy_actions_into(&self, py: Python<'_>, out: PyBuffer<u32>) -> PyResult<()> {
+    /// `reserve` > 0: sustainable variant that leaves that many gold pieces per region.
+    #[pyo3(signature = (out, reserve=0))]
+    pub fn greedy_actions_into(&self, py: Python<'_>, out: PyBuffer<u32>, reserve: u32) -> PyResult<()> {
         let o = RawSlice::new(&out, self.inner.n_envs(), "out", false)?;
         // SAFETY: validated above; `out` outlives the call.
         let o = unsafe { o.slice_mut() };
         let inner = &self.inner;
-        py.detach(move || inner.greedy_actions_into(o));
+        py.detach(move || inner.greedy_actions_into(o, reserve));
+        Ok(())
+    }
+
+    /// Renewable-gold episode stats per env into uint32 (n,) buffers: regions emptied
+    /// this episode, gold on the map. Read for done envs before resetting them.
+    pub fn regrowth_stats_into(&self, collapsed: PyBuffer<u32>, stock: PyBuffer<u32>) -> PyResult<()> {
+        let n = self.inner.n_envs();
+        let c = RawSlice::new(&collapsed, n, "collapsed", false)?;
+        let s = RawSlice::new(&stock, n, "stock", false)?;
+        ensure_disjoint(&[c.byte_range(), s.byte_range()])?;
+        // SAFETY: validated above; buffers outlive the call and do not overlap.
+        let (c, s) = unsafe { (c.slice_mut(), s.slice_mut()) };
+        self.inner.regrowth_stats_into(c, s);
         Ok(())
     }
 

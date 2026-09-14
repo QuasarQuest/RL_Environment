@@ -193,7 +193,42 @@ pub struct WorldConfig {
     /// argmax policy that picks it once tends to pick it again and stall.
     #[serde(default)]
     pub wait_only_when_idle: bool,
+    /// Sim ticks a `Wait` decision lasts (an option like any other; a pickup or deposit
+    /// still ends it early). 1 = the classic single-tick wait. Longer waits make idling
+    /// a real choice, e.g. letting regrowing gold recover.
+    #[serde(default = "default_wait_ticks")]
+    pub wait_ticks: u32,
+    /// Logistic gold regrowth per map region (see engine/regrowth.rs). When set, it
+    /// replaces the density-based gold placement and the gold respawn budget.
+    #[serde(default)]
+    pub gold_regrowth: Option<RegrowthConfig>,
 }
+
+fn default_wait_ticks() -> u32 { 1 }
+
+// ── Gold regrowth ─────────────────────────────────────────────────────────────
+
+/// Gold as a renewable resource. Each of the CLUSTER_K map regions (the regions the
+/// policy navigates to) holds a stock `s` of gold and grows it logistically: each tick
+/// a new piece appears with probability `rate · s · (1 − s / capacity)`. Growth is
+/// fastest at half capacity and ZERO at `s = 0` — an emptied region stays dead for
+/// the rest of the episode. That is the trade-off under study: stripping a region
+/// pays now, leaving a reserve pays later.
+#[derive(Debug, Deserialize, Clone)]
+pub struct RegrowthConfig {
+    /// Maximum gold per region.
+    pub capacity: u32,
+    /// Intrinsic growth rate per tick (logistic `r`).
+    pub rate: f32,
+    /// Each region starts with `capacity × U(lo, hi)` gold (at least one piece).
+    pub initial_fill: (f32, f32),
+    /// Chance a new piece is placed next to existing gold in its region (clumps)
+    /// rather than on any free tile of the region.
+    #[serde(default = "default_regrowth_clump_bias")]
+    pub clump_bias: f32,
+}
+
+fn default_regrowth_clump_bias() -> f32 { 0.7 }
 
 // ── WorldConfig methods ───────────────────────────────────────────────────────
 

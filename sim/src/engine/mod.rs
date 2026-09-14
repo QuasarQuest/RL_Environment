@@ -28,6 +28,7 @@ pub mod nav;
 pub mod obs;
 pub mod physics;
 pub mod pickup;
+pub mod regrowth;
 pub mod spawner;
 mod greedy;
 
@@ -141,6 +142,9 @@ pub struct SimCore {
 
     gold_positions: Vec<GridPos>,
     spawn_budgets:  Vec<SpawnBudget>,
+    /// Regions whose gold hit zero this episode (gold regrowth only — they never
+    /// recover). Surfaced as an episode statistic.
+    region_collapsed: [bool; CLUSTER_K],
     /// Spawn pocket around the base — items never spawn here (kept in sync on reset).
     spawn_block:    FxHashSet<GridPos>,
 
@@ -214,6 +218,7 @@ impl SimCore {
             last_decision: DecisionTelem::default(),
             last_option_ticks: 1,
             gold_positions, spawn_budgets, spawn_block,
+            region_collapsed: [false; CLUSTER_K],
             nav_cache: NavCache::new(),
             committed_cluster_goal: None,
             committed_item_goal: None,
@@ -244,6 +249,7 @@ impl SimCore {
         self.nav_cache = NavCache::new();
         self.committed_cluster_goal = None;
         self.committed_item_goal = None;
+        self.region_collapsed = [false; CLUSTER_K];
 
         self.tick       = 0;
         self.prev_gold  = 0;
@@ -274,6 +280,13 @@ impl SimCore {
         pickup::pickup(&mut self.agents, &mut self.items);
         physics::auto_deposit(&mut self.agents, &self.grid);
         tick_spawns(&mut self.items, &self.agents, &self.grid, &self.spawn_budgets, &self.spawn_block, &mut self.rng);
+        if let Some(rg) = &self.world_cfg.gold_regrowth {
+            regrowth::tick(rg, &mut self.items, &self.agents, &self.grid, &self.spawn_block, &mut self.rng);
+            let counts = regrowth::region_counts(&self.items, &self.grid);
+            for (collapsed, &n) in self.region_collapsed.iter_mut().zip(counts.iter()) {
+                *collapsed |= n == 0;
+            }
+        }
 
         self.gold_positions.clear();
         self.gold_positions.extend(
@@ -365,7 +378,10 @@ impl SimCore {
             option_ticks += 1;
 
             if d { break true; }
-            if !rl_action.is_navigation() { break false; }    // Wait: single tick
+            // Wait lasts `wait_ticks` (1 by default) unless an event below ends it sooner.
+            if !rl_action.is_navigation() && option_ticks >= self.world_cfg.wait_ticks.max(1) as u64 {
+                break false;
+            }
             if option_ticks >= MAX_OPTION_TICKS { break false; }
             // A reward-relevant event occurred this tick → return control to the policy.
             // Buff pickups (speed/multiplier) change neither gold_carried nor score, so
@@ -383,7 +399,7 @@ impl SimCore {
             // Option ends once the agent stops pursuing its goal — arrived, wall-blocked
             // or no valid target. A cadence "rest" tick (no step, but still en route)
             // is NOT an ending, so the option survives the base half-speed movement.
-            if !self.en_route { break false; }
+            if rl_action.is_navigation() && !self.en_route { break false; }
         };
         self.last_option_ticks = option_ticks;
         self.build_observation();
@@ -723,6 +739,13 @@ impl SimCore {
     }
 
     pub fn match_ticks(&self) -> u64 { self.match_ticks }
+
+    /// Episode statistics for renewable gold: (regions emptied so far this episode,
+    /// gold currently on the map). The first is always 0 without `gold_regrowth`.
+    pub fn regrowth_stats(&self) -> (u32, u32) {
+        let collapsed = self.region_collapsed.iter().filter(|&&c| c).count() as u32;
+        (collapsed, self.gold_positions.len() as u32)
+    }
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -739,6 +762,9 @@ fn build_spawn_budgets(items: &[ItemState], cfg: &WorldConfig) -> Vec<SpawnBudge
     let gc = &cfg.item_density.gold_clustering;
     let mut budgets = Vec::new();
     for kind in [Gold, Speed, Multiplier] {
+        if kind == Gold && cfg.gold_regrowth.is_some() {
+            continue; // renewable gold grows per region instead (engine/regrowth.rs)
+        }
         let target = items.iter().filter(|it| it.kind == kind).count();
         if target == 0 { continue; }
         let spawn_prob = if kind == Gold { DEFAULT_SPAWN_PROB } else { DEFAULT_SPAWN_PROB * 0.5 };

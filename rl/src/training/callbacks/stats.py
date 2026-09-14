@@ -34,12 +34,16 @@ class EpisodeStatsCallback(BaseCallback):
                 "episode_reward": float(ep["r"]),
                 "episode_length": int(ep["l"]),
                 "score": float(info.get("score", 0.0)),
+                "collapsed_regions": int(info.get("collapsed_regions", 0)),
+                "gold_stock": int(info.get("gold_stock", 0)),
             }
             self._writer.append(row)
 
             self.logger.record("game/episode_reward", row["episode_reward"])
             self.logger.record("game/episode_length", row["episode_length"])
             self.logger.record("game/score", row["score"])
+            self.logger.record("game/collapsed_regions", row["collapsed_regions"])
+            self.logger.record("game/gold_stock", row["gold_stock"])
 
         elapsed = max(time.time() - self._start_time, 1.0)
         self.logger.record("perf/steps_per_sec", (self.num_timesteps - self._start_steps) / elapsed)

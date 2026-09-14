@@ -47,11 +47,16 @@ class ReferenceEnv:
         self.ep_l += 1
         infos = [{} for _ in range(N_ENVS)]
         done_idx = np.where(dones)[0]
+        collapsed = np.zeros(N_ENVS, dtype=np.uint32)
+        stock = np.zeros(N_ENVS, dtype=np.uint32)
+        self.b.regrowth_stats_into(collapsed, stock)
         for i in done_idx:
             infos[i]["terminal_observation"] = obs[i].copy()
             infos[i]["TimeLimit.truncated"] = True
             infos[i]["episode"] = {"r": float(self.ep_r[i]), "l": int(self.ep_l[i])}
             infos[i]["score"] = float(self.b.get_agents(int(i))[0][4])
+            infos[i]["collapsed_regions"] = int(collapsed[i])
+            infos[i]["gold_stock"] = int(stock[i])
             self.ep_r[i] = 0.0
             self.ep_l[i] = 0
         if len(done_idx) > 0:

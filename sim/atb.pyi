@@ -45,7 +45,12 @@ class PyBatchEnv:
         masks: npt.NDArray[np.uint8],      # (n, action_size())
     ) -> None: ...
     # Greedy baseline bot's action per env into `out` (sim/src/engine/greedy.rs).
-    def greedy_actions_into(self, out: npt.NDArray[np.uint32]) -> None: ...
+    # reserve > 0: sustainable variant leaving that many gold pieces per region.
+    def greedy_actions_into(self, out: npt.NDArray[np.uint32], reserve: int = 0) -> None: ...
+    # Renewable gold: regions emptied this episode, gold on map (read before resetting).
+    def regrowth_stats_into(
+        self, collapsed: npt.NDArray[np.uint32], stock: npt.NDArray[np.uint32]
+    ) -> None: ...
     # Returns (obs_bytearray, rewards, dones); reshape obs to (n_envs, obs_total()).
     def step_batch(
         self, actions: list[int]

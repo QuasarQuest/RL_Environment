@@ -15,6 +15,11 @@
 //   4. Go to the nearest reachable gold (its region's committed target IS that gold).
 //   5. Otherwise bank what is carried, else wait.
 //
+// `greedy_action_with_reserve(r)` is the same bot but treats a region as depleted once
+// it holds `r` or fewer pieces — the "sustainable" baseline for renewable gold
+// (engine/regrowth.rs). With nothing eligible it banks, then waits if Wait is legal,
+// and only harvests below the reserve when no other action exists.
+//
 // "Near" is true path distance (BFS around walls), and travel time accounts for the
 // movement cadence: one tile every tick while speed-boosted, every other tick without.
 
@@ -33,6 +38,11 @@ impl SimCore {
     /// The greedy baseline's action for the current decision point (always valid under
     /// `action_mask`). Deterministic given the state.
     pub fn greedy_action(&self) -> u32 {
+        self.greedy_action_with_reserve(0)
+    }
+
+    /// Greedy bot that leaves `reserve` gold pieces in every region (see module docs).
+    pub fn greedy_action_with_reserve(&self, reserve: u32) -> u32 {
         let mask = self.action_mask();
         let valid = |a: u32| mask[a as usize];
         let agent = &self.agents[0];
@@ -73,13 +83,18 @@ impl SimCore {
                 find_clusters(&self.gold_positions, self.grid.width as i32, self.grid.height as i32);
             &computed_clusters
         };
-        let nearest_gold = (0..CLUSTER_K)
-            .filter(|&k| valid(k as u32))
-            .filter_map(|k| {
-                let g = clusters[k].as_ref()?.nearest_reachable_gold(dist, &self.grid)?;
-                Some((path(g)?, k, g))
-            })
-            .min_by_key(|&(d, k, _)| (d, k));
+        let nearest_in = |eligible: &dyn Fn(usize) -> bool| {
+            (0..CLUSTER_K)
+                .filter(|&k| valid(k as u32) && eligible(k))
+                .filter_map(|k| {
+                    let g = clusters[k].as_ref()?.nearest_reachable_gold(dist, &self.grid)?;
+                    Some((path(g)?, k, g))
+                })
+                .min_by_key(|&(d, k, _)| (d, k))
+        };
+        let above_reserve =
+            |k: usize| clusters[k].as_ref().is_some_and(|c| c.count() as u32 > reserve);
+        let nearest_gold = nearest_in(&above_reserve);
 
         // 2. A pickup-and-return would overrun the clock: bank what we have.
         if carrying > 0 && valid(ACTION_BASE) {
@@ -117,11 +132,15 @@ impl SimCore {
             return k as u32;
         }
 
-        // 5. Nothing to collect.
+        // 5. Nothing to collect above the reserve: bank, else wait for regrowth, else
+        //    (Wait not legal) take the nearest gold anyway.
         if carrying > 0 && valid(ACTION_BASE) {
             return ACTION_BASE;
         }
-        ACTION_WAIT
+        if valid(ACTION_WAIT) {
+            return ACTION_WAIT;
+        }
+        nearest_in(&|_| true).map_or(ACTION_WAIT, |(_, k, _)| k as u32)
     }
 }
 
@@ -166,6 +185,57 @@ mod tests {
             let (_, done) = sim.step_option(sim.greedy_action());
             if done { sim.reset(); }
         }
+    }
+
+    fn regrowth_world(extra: &str) -> std::path::PathBuf {
+        let text = std::fs::read_to_string(stage_config(1)).unwrap()
+            .replace("wait_only_when_idle: true,", &format!("wait_only_when_idle: false,\n    {extra}"));
+        let path = std::env::temp_dir().join(format!("atb_regrowth_{}_{}.ron", std::process::id(), extra.len()));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn wait_lasts_wait_ticks() {
+        let path = regrowth_world("wait_ticks: 16,");
+        let mut sim = SimCore::new_with_seed(path.to_str().unwrap(), Some(9));
+        let (_, done) = sim.step_option(ACTION_WAIT);
+        assert!(!done);
+        // A spawned item under the agent could end the wait early; the base pocket is item-free.
+        assert_eq!(sim.last_option_ticks(), 16);
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn reserve_bot_leaves_the_reserve_and_greedy_strips_regions() {
+            let path = regrowth_world(
+            "wait_ticks: 16,\n    gold_regrowth: Some(( capacity: 12, rate: 0.0, initial_fill: (0.5, 0.5) )),");
+        // (regions emptied, gold left on the map) over a few episodes.
+        let run = |reserve: u32| {
+            let (mut collapsed, mut stock) = (0u32, 0u32);
+            for seed in 0..6 {
+                let mut sim = SimCore::new_with_seed(path.to_str().unwrap(), Some(seed));
+                loop {
+                    let a = sim.greedy_action_with_reserve(reserve);
+                    assert!(sim.action_mask()[a as usize]);
+                    let (_, done) = sim.step_option(a);
+                    if done { break; }
+                }
+                let (c, s) = sim.regrowth_stats();
+                collapsed += c;
+                stock += s;
+            }
+            (collapsed, stock)
+        };
+        // rate 0: nothing regrows, so only the bot's choices protect a region. The reserve
+        // is not absolute — walking over gold picks it up, so A* routes through a region
+        // can still take a piece — but it must clearly preserve more gold than greedy.
+        let (collapsed_greedy, stock_greedy) = run(0);
+        let (collapsed_reserve, stock_reserve) = run(4);
+        eprintln!("greedy: collapsed {collapsed_greedy} stock {stock_greedy} | reserve 4: collapsed {collapsed_reserve} stock {stock_reserve}");
+        assert!(collapsed_reserve < collapsed_greedy, "reserve bot emptied as many regions as greedy");
+        assert!(stock_reserve > stock_greedy, "reserve bot left no more gold than greedy");
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

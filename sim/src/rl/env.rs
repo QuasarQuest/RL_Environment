@@ -254,12 +254,23 @@ impl BatchEnv {
 
     /// Greedy baseline bot's action for every env (see engine/greedy.rs), computed in
     /// parallel into `out` (length n_envs). Valid under each env's current action mask.
-    pub fn greedy_actions_into(&self, out: &mut [u32]) {
+    /// `reserve` > 0 selects the sustainable variant (leaves that many pieces per region).
+    pub fn greedy_actions_into(&self, out: &mut [u32], reserve: u32) {
         assert_eq!(out.len(), self.envs.len(), "greedy_actions_into: out must have n_envs entries");
         self.envs
             .par_iter()
             .zip(out.par_iter_mut())
-            .for_each(|(env, a)| *a = env.greedy_action());
+            .for_each(|(env, a)| *a = env.greedy_action_with_reserve(reserve));
+    }
+
+    /// Per-env renewable-gold statistics (see SimCore::regrowth_stats): regions emptied
+    /// this episode and gold on the map. Read for done envs before resetting them.
+    pub fn regrowth_stats_into(&self, collapsed: &mut [u32], stock: &mut [u32]) {
+        assert!(collapsed.len() == self.envs.len() && stock.len() == self.envs.len(),
+            "regrowth_stats_into: buffers must have n_envs entries");
+        for ((env, c), s) in self.envs.iter().zip(collapsed.iter_mut()).zip(stock.iter_mut()) {
+            (*c, *s) = env.regrowth_stats();
+        }
     }
 
     /// Per-env decision telemetry from the most recent `step_batch`:
