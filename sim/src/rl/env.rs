@@ -252,6 +252,16 @@ impl BatchEnv {
             });
     }
 
+    /// Greedy baseline bot's action for every env (see engine/greedy.rs), computed in
+    /// parallel into `out` (length n_envs). Valid under each env's current action mask.
+    pub fn greedy_actions_into(&self, out: &mut [u32]) {
+        assert_eq!(out.len(), self.envs.len(), "greedy_actions_into: out must have n_envs entries");
+        self.envs
+            .par_iter()
+            .zip(out.par_iter_mut())
+            .for_each(|(env, a)| *a = env.greedy_action());
+    }
+
     /// Per-env decision telemetry from the most recent `step_batch`:
     /// (chosen_gold_distance, is_cluster_action, own_region_had_gold, skipped_own_region).
     pub fn decision_telemetry(&self) -> (&[i32], &[bool], &[bool], &[bool]) {

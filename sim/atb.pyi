@@ -44,6 +44,8 @@ class PyBatchEnv:
         obs: npt.NDArray[np.float32],      # (n, obs_total())
         masks: npt.NDArray[np.uint8],      # (n, action_size())
     ) -> None: ...
+    # Greedy baseline bot's action per env into `out` (sim/src/engine/greedy.rs).
+    def greedy_actions_into(self, out: npt.NDArray[np.uint32]) -> None: ...
     # Returns (obs_bytearray, rewards, dones); reshape obs to (n_envs, obs_total()).
     def step_batch(
         self, actions: list[int]

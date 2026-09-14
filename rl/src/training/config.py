@@ -86,6 +86,11 @@ class TrainConfig:
     # CUDA. No-ops on CPU. amp changes numerics slightly (A/B-checked against fp32).
     amp: bool = True
     channels_last: bool = True
+    # Evaluation maps are seeded eval_seed + i (fixed across evaluations and runs,
+    # disjoint from training seeds in practice); eval_best is selected by the mean
+    # game score of `eval_select` ∈ {"sampled", "deterministic"} play.
+    eval_seed: int = 1_000_000
+    eval_select: str = "sampled"
 
 
 # ---------------------------------------------------------------------------

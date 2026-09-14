@@ -3,9 +3,8 @@
 #
 # Target: ~2-3 min per run (RTX 4070 Laptop dev machine).
 #
-# Eval is single-threaded (DummyVecEnv, 1 env) — Rayon only runs during
-# training rollouts. Keep eval_episodes low and eval_freq high to minimise
-# the single-threaded eval overhead relative to the parallel training time.
+# Eval is batched on the Rust env (callbacks/eval.py) and cheap; fewer episodes
+# only trade eval precision for a little speed.
 #
 # Usage:
 #   atb-train +experiment=fast_iter
@@ -19,7 +18,7 @@ defaults:
 train:
   total_timesteps: 200_000
   eval_freq:       100_000
-  eval_episodes:   3
+  eval_episodes:   32
   checkpoint_freq: 200_000
   run_name:        fast
 

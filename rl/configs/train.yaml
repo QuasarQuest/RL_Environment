@@ -18,14 +18,21 @@ train:
   # one high-level DECISION (a full A* traversal), not one sim tick — so this goes
   # much further than the same count did under per-tick stepping.
   total_timesteps: 2_000_000
-  checkpoint_freq: 50_000
+  # Periodic crash-recovery checkpoints (~30 MB each). At ~17k steps/s the old 50k
+  # cadence wrote a checkpoint every 3 s (1.3 GB per 2M-step run).
+  checkpoint_freq: 500_000
   eval_freq: 250_000
-  eval_episodes: 10
+  # Batched and seeded (callbacks/eval.py): 64 fixed maps per eval, sampled + argmax
+  # policy + greedy bot, in well under a second. 10 single-env episodes had a std of
+  # 20-58, so eval_best was mostly picked by noise.
+  eval_episodes: 64
+  eval_seed: 1_000_000
+  eval_select: sampled
   device: auto
   # Regenerate plots every N env steps during training (0 = only at stage end).
   # Rendering runs in a non-blocking subprocess, so training never stalls on it.
-  # Lower to e.g. 25_000 for more frequent refreshes.
-  plot_freq: 100_000
+  # (100k meant a full re-plot every ~6 s at current training speed.)
+  plot_freq: 500_000
   # CUDA speed flags for the CNN extractor (no-ops on CPU): bf16 autocast (~2x faster
   # PPO updates; A/B-checked against fp32) and channels_last conv layout.
   amp: true

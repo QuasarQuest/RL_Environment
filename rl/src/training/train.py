@@ -34,7 +34,9 @@ import os
 # writer + read-only monitors ⇒ safe. See monitoring/stats_writer.py for the rationale.
 os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
 
+import json
 import math
+import secrets
 import time
 from pathlib import Path
 from typing import cast
@@ -55,6 +57,7 @@ from network.export import export_to_onnx
 from network.policy import ATB_POLICY_KWARGS
 from training.algos import get_algo
 from training.callbacks import (
+    BatchedEvalCallback,
     CheckpointCallback,
     EntropyCoefScheduleCallback,
     EpisodeStatsCallback,
@@ -62,7 +65,6 @@ from training.callbacks import (
     PolicyTelemetryCallback,
     RichLogCallback,
     kv_table,
-    make_eval_callback,
 )
 from training.config import EnvConfig, PpoConfig, TrainConfig, register_configs
 from training.schedules import linear_schedule
@@ -111,26 +113,6 @@ def _print_arch(model) -> None:
         console.print(f"  [dim]vf[/dim]              : {vf_str}")
 
 
-def _sync_vecnorm_stats(
-        src: VecNormalize | None,
-        dst: VecNormalize | None,
-) -> None:
-    """Point dst's running stats at the same objects as src.
-
-    Both obs_rms and ret_rms are RunningMeanStd instances. Assigning the
-    reference (not a copy) means dst always reads the latest training stats
-    without any explicit sync call — eval always sees what the policy sees.
-
-    Called once after env construction and again after resume so the eval
-    env is never left with freshly-initialised (mean=0, var=1) statistics.
-    """
-    if src is None or dst is None:
-        return
-    if src.norm_obs:
-        dst.obs_rms = src.obs_rms
-    dst.ret_rms = src.ret_rms
-
-
 def _vecnorm_path_for(model_path: str) -> Path:
     """Return the _vecnorm.pkl path that CheckpointCallback writes.
 
@@ -146,8 +128,8 @@ def _vecnorm_path_for(model_path: str) -> Path:
 def _resolve_resume(model_path: str) -> tuple[str, Path]:
     """Return (sb3_load_path, vecnorm_path) for a resume checkpoint.
 
-    eval_best is a directory containing best_model.zip written by EvalCallback;
-    vecnorm is saved as a sibling file at {dir}_vecnorm.pkl by EvalWithVecNorm.
+    eval_best is a directory containing best_model.zip written by BatchedEvalCallback;
+    vecnorm is saved as a sibling file at {dir}_vecnorm.pkl by the same callback.
     All other checkpoints (checkpoints/step_N, final) are bare zip paths.
     """
     p = Path(model_path)
@@ -226,6 +208,16 @@ def train(cfg: DictConfig) -> None:
 
     algo_spec = get_algo(t_cfg.algo)
     run_dir = Path(HydraConfig.get().runtime.output_dir)
+    if e_cfg.seed is None:
+        # Unseeded runs still get a concrete seed — recorded below — so any run can be
+        # reproduced (env maps and PyTorch init; CUDA kernels stay nondeterministic).
+        e_cfg.seed = secrets.randbelow(2**31)
+    (run_dir / "run_info.json").write_text(json.dumps({
+        "seed": e_cfg.seed,
+        "eval_seed": t_cfg.eval_seed,
+        "stage": e_cfg.stage,
+        "resume": getattr(t_cfg, "resume", None),
+    }, indent=2) + "\n")
     ckpt_dir = run_dir / "checkpoints"
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     run_tag = run_dir.name
@@ -269,14 +261,6 @@ def train(cfg: DictConfig) -> None:
     # One per-tick discount, two config files — fail fast if they desync.
     _assert_gamma_consistency(vec_env, p_cfg.gamma)
     vec_normalize = vec_env if isinstance(vec_env, VecNormalize) else None
-    eval_env = build_vec_env(e_cfg, eval_mode=True, gamma=p_cfg.gamma)
-    eval_normalize = eval_env if isinstance(eval_env, VecNormalize) else None
-
-    # Share live running-stat references so the eval env always uses the same
-    # obs_rms/ret_rms objects as training. Without this, eval_env starts with
-    # freshly-initialised stats (mean=0, var=1) causing the agent to act
-    # randomly in eval — producing the flat -5.00 reward (pure tick penalty).
-    _sync_vecnorm_stats(vec_normalize, eval_normalize)
 
     # Schedules.
     lr_schedule = linear_schedule(p_cfg.learning_rate, p_cfg.learning_rate_final)
@@ -313,9 +297,6 @@ def train(cfg: DictConfig) -> None:
             console.print(f"  vecnorm  ← {vn_path}")
         elif vec_normalize is not None:
             console.print(f"  [yellow]vecnorm not found at {vn_path}, using fresh stats[/yellow]")
-        # Re-sync eval stats after potentially reloading vec_normalize.
-        eval_normalize = eval_env if isinstance(eval_env, VecNormalize) else None
-        _sync_vecnorm_stats(vec_normalize, eval_normalize)
     else:
         policy_kwargs = {
             **ATB_POLICY_KWARGS,
@@ -360,7 +341,7 @@ def train(cfg: DictConfig) -> None:
             save_freq=t_cfg.checkpoint_freq,
             ckpt_dir=ckpt_dir,
             vec_normalize=vec_normalize,
-            # ONNX export happens on eval-best only (make_eval_callback below):
+            # ONNX export happens on eval-best only (BatchedEvalCallback below):
             # a synchronous deepcopy + onnxruntime validation per periodic
             # checkpoint stalls the GPU-update-bound training loop for seconds.
             onnx_export=False,
@@ -372,22 +353,16 @@ def train(cfg: DictConfig) -> None:
         SmdpDiscountCallback(),
         RichLogCallback(console),
         EntropyCoefScheduleCallback(schedule=ent_schedule),
-        # make_eval_callback saves vec_normalize alongside every eval-best model
-        # (SB3's stock EvalCallback only saves the zip, leaving no matching
-        # _vecnorm.pkl) and selects the maskable vs standard eval base by algo so
-        # masking-only kwargs are never passed to a non-maskable model's predict().
-        make_eval_callback(
-            t_cfg.algo,
-            eval_env=eval_env,
+        # Batched, seeded eval on fixed maps (sampled + argmax + greedy baseline);
+        # eval_best is selected by game score. See callbacks/eval.py.
+        BatchedEvalCallback(
+            config_path=e_cfg.config_path,
+            eval_freq=t_cfg.eval_freq,
+            n_episodes=t_cfg.eval_episodes,
+            seed=t_cfg.eval_seed,
             best_model_save_path=eval_best_path,
             log_path=str(run_dir / "eval_log"),
-            eval_freq=max(t_cfg.eval_freq // max(e_cfg.n_envs, 1), 1),
-            # Episode count comes from cfg (default 10) — 3 was too noisy
-            # given high episode variance (std ~9 in the first run).
-            n_eval_episodes=t_cfg.eval_episodes,
-            deterministic=True,
-            render=False,
-            verbose=0,
+            select=t_cfg.eval_select,
             vec_normalize=vec_normalize,
             onnx_path=run_dir / "models" / "eval_best" / "policy.onnx",
         ),
@@ -417,7 +392,6 @@ def train(cfg: DictConfig) -> None:
     finally:
         stats_callback.close()
         vec_env.close()
-        eval_env.close()
 
     elapsed = time.time() - t0
     if interrupted:

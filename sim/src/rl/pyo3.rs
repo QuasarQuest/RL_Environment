@@ -215,6 +215,17 @@ impl PyBatchEnv {
         Ok(())
     }
 
+    /// Greedy baseline bot's action per env, written into `out` (uint32 (n,)). Same
+    /// option space and masks as the RL policy — see sim/src/engine/greedy.rs.
+    pub fn greedy_actions_into(&self, py: Python<'_>, out: PyBuffer<u32>) -> PyResult<()> {
+        let o = RawSlice::new(&out, self.inner.n_envs(), "out", false)?;
+        // SAFETY: validated above; `out` outlives the call.
+        let o = unsafe { o.slice_mut() };
+        let inner = &self.inner;
+        py.detach(move || inner.greedy_actions_into(o));
+        Ok(())
+    }
+
     /// Step all envs in parallel. Returns (obs_bytearray, rewards, dones).
     ///
     /// obs_bytearray : flat [n_envs * OBS_TOTAL * 4 bytes]; reshape to (n_envs, obs_total()).

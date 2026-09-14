@@ -21,7 +21,7 @@ MATURIN     := $(VENV)/bin/maturin
 ATB_TRAIN   := $(VENV)/bin/atb-train
 ATB_MONITOR := $(VENV)/bin/atb-monitor
 
-.PHONY: help venv build build-debug check check-python check-rust check-equiv bench \
+.PHONY: help venv build build-debug check check-python check-rust check-equiv bench evaluate \
         train train-sequential resume-latest monitor profile \
         viewer viewer-fast clean
 
@@ -33,6 +33,7 @@ help:
 	@echo "check-python   ruff + pyright only"
 	@echo "check-rust     clippy + cargo test only"
 	@echo "check-equiv    behaviour-equivalence tests (sim fingerprints, env + rollout); needs build"
+	@echo "evaluate       compare policies on identical maps (ARGS=\"--stage 1 greedy runs/X/final.zip\")"
 	@echo "bench          training-loop throughput with per-phase breakdown (ARGS=\"--n-envs 512\")"
 	@echo "train          atb-train (ARGS=\"...\" to pass overrides)"
 	@echo "train-sequential  run rl/scripts/train_sequential.py"
@@ -71,6 +72,9 @@ check-equiv:
 
 bench:
 	$(PYTHON) rl/scripts/bench_train_loop.py $(ARGS)
+
+evaluate:
+	$(PYTHON) rl/scripts/evaluate.py $(ARGS)
 
 train:
 	cd rl && PYTHONUNBUFFERED=1 $(ATB_TRAIN) $(ARGS)

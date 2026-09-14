@@ -29,6 +29,7 @@ pub mod obs;
 pub mod physics;
 pub mod pickup;
 pub mod spawner;
+mod greedy;
 
 pub use crate::entity::{AgentState, ItemState};
 
