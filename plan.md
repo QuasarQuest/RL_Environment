@@ -98,18 +98,36 @@ seeds): `runs/run_s1_1789375928` (stopped at 1.74M) and `runs/run_s1_1789376744`
   largely by noise (three ONNX re-exports in the last minute of one run).
 - **Open question:** is 45 good? There is no scripted baseline to compare against.
 
-### v1 closeout
-- [ ] Commit the performance work; tag `v1-final`.
-- [ ] **Greedy baseline bot** (Rust, same options): nearest reachable gold region, bank
-  when full, grab a buff when it is closer than the next gold. Report agent vs bot score
-  per stage over the same seeds — answers "is 45 good?".
-- [ ] **Evaluation:** batched eval on `BatchVecEnv` with ≥ 64 episodes on fixed seeds;
-  select eval_best on that (cheap now).
-- [ ] **Seeds:** default `env.seed` per run (recorded in the run dir) so repeated runs
-  are reproducible and comparable.
-- [ ] **Curriculum budget:** stage 1 saturates near ~1.2M steps; check stages 2–3
-  the same way and trim `train_sequential.py` budgets.
-- **Accept:** baseline report per stage; eval std of the mean below ~3 points.
+### v1 closeout (2026-09-14)
+- [x] Commit the performance work (branch `v1-closeout`).
+- [x] **Greedy baseline bot** (`sim/src/engine/greedy.rs`): same options and mask as the
+  agent; banks when full or when the clock only allows the trip home, takes buffs no
+  farther than the nearest gold, else nearest reachable gold.
+- [x] **Evaluation:** `BatchedEvalCallback` — 64 fixed maps per eval (sampled + argmax +
+  bot), eval_best selected by sampled game score; `make evaluate` for paired
+  comparisons on 256+ maps.
+- [x] **Seeds:** every run gets a concrete seed recorded in `run_info.json`.
+- [x] **Learning fixes (A/B, stage 1, 3 seeds × 6 variants):** argmax play stalled on Wait
+  (47% of decisions). Wait is now only legal when nothing else is, and γ = 0.995
+  (beat 0.99 and 0.999). argmax score 43.7 → 46.6, argmax Wait 47% → 0%.
+- [x] **Curriculum budgets:** 1.25M / 2M / 2M (was 1.75M / 2.5M / 3M), from the
+  saturation points below.
+- [ ] Tag `v1-final`.
+
+**Final v1 results** — 3-seed curriculum with the new defaults, eval_best models scored
+on the same 256 maps per stage as the greedy bot:
+
+| Stage | Greedy bot | Agent, sampled | Agent, argmax | argmax vs bot | 98% of plateau reached |
+|---|---|---|---|---|---|
+| 1 | 47.5 | 45.5 ± 0.3 | 46.6 ± 0.2 | −0.9 (−2%) | 1.0–1.25M steps |
+| 2 | 115.0 | 143.7 ± 0.9 | 145.9 ± 0.7 | **+30.9 (+27%)** | 1.0–2.0M |
+| 3 | 165.5 | 212.2 ± 0.4 | 216.2 ± 0.8 | **+50.7 (+31%)** | 1.0–1.25M |
+
+- Stage 1 (open map, gold only) is where greedy "nearest gold" is close to optimal; the
+  agent matches it within 2%.
+- With walls and speed/multiplier items (stages 2–3) the agent is ~30% better than the
+  bot — the learned policy exploits trade-offs the hand-written rules don't.
+- One full 3-stage curriculum takes ~9 minutes.
 
 ---
 

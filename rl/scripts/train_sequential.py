@@ -7,7 +7,7 @@ transferring policy weights and VecNormalize running stats.
 
 Usage
 -----
-# Full run from scratch (1.5 M steps per stage):
+# Full run from scratch (1.25M / 2M / 2M steps):
     python rl/scripts/train_sequential.py
 
 # Quick exploratory run (override timesteps):
@@ -46,10 +46,13 @@ RUNS_DIR = PROJECT_ROOT / "runs"
 
 # ── Per-stage timesteps (override all with --timesteps) ───────────────────────
 
+# From the 2026-09-14 curriculum (3 seeds, 1.5M/3M/4M budgets): the sampled eval
+# score reaches 98% of its plateau by ~1.0-1.25M steps in stage 1, ~1.0-2.0M in
+# stage 2 and ~1.0-1.25M in stage 3 (stage 3 gains only ~1% over its last 2M).
 DEFAULT_TIMESTEPS: dict[int, int] = {  # overridable with --stage-timesteps
-    1: 1_750_000,
-    2: 2_500_000,
-    3: 3_000_000,
+    1: 1_250_000,
+    2: 2_000_000,
+    3: 2_000_000,
 }
 
 PLOT_SCRIPT = SCRIPT_DIR / "plot_runs.py"
