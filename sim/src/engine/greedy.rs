@@ -128,7 +128,7 @@ impl SimCore {
 #[cfg(test)]
 mod tests {
     use crate::engine::SimCore;
-    use crate::rl::action::ACTION_SIZE;
+    use crate::rl::action::{ACTION_SIZE, ACTION_WAIT};
 
     fn stage_config(stage: u32) -> String {
         format!("{}/../assets/world/config_stage{stage}.ron", env!("CARGO_MANIFEST_DIR"))
@@ -150,6 +150,23 @@ mod tests {
             total += sim.agents[0].score as u64;
         }
         total as f64 / episodes as f64
+    }
+
+    #[test]
+    fn wait_only_when_idle_demotes_wait_to_fallback() {
+        let text = std::fs::read_to_string(stage_config(1)).unwrap();
+        let path = std::env::temp_dir().join(format!("atb_wait_idle_{}.ron", std::process::id()));
+        std::fs::write(&path, text.replacen("reward:", "wait_only_when_idle: true,\n    reward:", 1)).unwrap();
+        let mut sim = SimCore::new_with_seed(path.to_str().unwrap(), Some(5));
+        for _ in 0..300 {
+            let mask = sim.action_mask();
+            let others = mask.iter().enumerate().any(|(a, &m)| m && a != ACTION_WAIT as usize);
+            assert!(mask.iter().any(|&m| m), "no legal action");
+            assert_eq!(mask[ACTION_WAIT as usize], !others, "Wait must be legal exactly when nothing else is");
+            let (_, done) = sim.step_option(sim.greedy_action());
+            if done { sim.reset(); }
+        }
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

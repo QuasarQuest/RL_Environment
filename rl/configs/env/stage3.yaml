@@ -6,6 +6,8 @@ stage: 3
 n_envs: 64
 
 seed: null
+# Optional explicit world .ron (default: assets/world/config_stage<stage>.ron).
+world_config: null
 max_episode_steps: null
 
 

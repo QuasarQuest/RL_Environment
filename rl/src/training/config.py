@@ -64,8 +64,14 @@ class EnvConfig:
     normalize_obs: bool = MISSING
     normalize_reward: bool = MISSING
 
+    # Explicit world .ron to use instead of assets/world/config_stage{stage}.ron — for
+    # experiments on world/reward parameters (e.g. a variant with another option_gamma).
+    world_config: str | None = None
+
     @property
     def config_path(self) -> str:
+        if self.world_config is not None:
+            return self.world_config
         return resolve_config_path(self.stage)
 
 

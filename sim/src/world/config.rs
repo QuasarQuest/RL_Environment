@@ -187,6 +187,12 @@ pub struct WorldConfig {
     pub item_density: ItemDensityConfig,
     #[serde(default)]
     pub reward: RewardConfig,
+    /// When true, `Wait` is only a legal action if no other action is (it stays the
+    /// always-available fallback, but can no longer be chosen over real options).
+    /// Motivation: a Wait decision lasts one tick and barely changes the state, so an
+    /// argmax policy that picks it once tends to pick it again and stall.
+    #[serde(default)]
+    pub wait_only_when_idle: bool,
 }
 
 // ── WorldConfig methods ───────────────────────────────────────────────────────

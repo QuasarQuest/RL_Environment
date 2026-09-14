@@ -408,13 +408,13 @@ impl SimCore {
     }
 
     /// Per-decision action mask: `valid[i] == true` iff action `i` is worth taking.
-    /// `Wait` is never masked so there is always a legal action.
+    /// At least one action is always legal: `Wait` is valid whenever nothing else is.
     ///
     ///   - cluster k : valid iff region k holds REACHABLE gold AND the agent can carry more
     ///   - base      : valid iff the agent is carrying gold
     ///   - speed     : valid iff a REACHABLE speed-boost item exists on the map
     ///   - multiplier: valid iff a REACHABLE multiplier item exists AND no charge is held
-    ///   - wait      : always valid (fallback)
+    ///   - wait      : valid (fallback); with `wait_only_when_idle`, only when nothing else is
     pub fn action_mask(&self) -> [bool; ACTION_SIZE] {
         let mut mask = [false; ACTION_SIZE];
         mask[ACTION_WAIT as usize] = true;
@@ -473,6 +473,12 @@ impl SimCore {
             && self.items.iter().any(|it| it.kind == ItemKind::Multiplier && reachable(it.pos))
         {
             mask[ACTION_MULT as usize] = true;
+        }
+        // Optionally demote Wait to a pure fallback (see WorldConfig::wait_only_when_idle).
+        if self.world_cfg.wait_only_when_idle
+            && mask.iter().enumerate().any(|(a, &m)| m && a != ACTION_WAIT as usize)
+        {
+            mask[ACTION_WAIT as usize] = false;
         }
         mask
     }
