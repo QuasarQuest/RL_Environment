@@ -46,7 +46,7 @@ RUNS_DIR = PROJECT_ROOT / "runs"
 
 # ── Per-stage timesteps (override all with --timesteps) ───────────────────────
 
-DEFAULT_TIMESTEPS: dict[int, int] = {
+DEFAULT_TIMESTEPS: dict[int, int] = {  # overridable with --stage-timesteps
     1: 1_750_000,
     2: 2_500_000,
     3: 3_000_000,
@@ -106,6 +106,7 @@ def run_stage(
         run_name: str,
         timesteps: int,
         resume: Path | None,
+        seed: int | None = None,
 ) -> tuple[Path, float]:
     """Invoke atb-train for *stage* and return (run_dir, elapsed_seconds)."""
     cmd = [
@@ -114,6 +115,8 @@ def run_stage(
         f"train.run_name={run_name}",
         f"train.total_timesteps={timesteps}",
     ]
+    if seed is not None:
+        cmd.append(f"env.seed={seed}")
 
     if resume is not None:
         # Hydra requires + prefix for keys not in the YAML defaults.
@@ -160,6 +163,11 @@ def main() -> None:
                         metavar="N", help="Stages to run (default: 1 2 3)")
     parser.add_argument("--timesteps", type=int, default=None,
                         help="Override timesteps for every stage")
+    parser.add_argument("--stage-timesteps", nargs="+", default=[], metavar="STAGE:STEPS",
+                        help="Per-stage override, e.g. 1:1500000 3:4000000")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="env.seed for every stage (default: a random seed per stage, "
+                             "recorded in each run's run_info.json)")
     parser.add_argument("--name", default="seq",
                         help="Run-name prefix (default: seq)")
     parser.add_argument("--from-run", type=Path, default=None, metavar="DIR",
@@ -169,6 +177,7 @@ def main() -> None:
     args = parser.parse_args()
 
     stages: list[int] = sorted(int(s) for s in args.stages)
+    stage_steps = {int(k): int(v) for k, v in (item.split(":", 1) for item in args.stage_timesteps)}
     run_name = args.name
     prev_dir: Path | None = args.from_run
 
@@ -185,11 +194,11 @@ def main() -> None:
     t_total = time.time()
 
     for stage in stages:
-        ts = args.timesteps if args.timesteps else DEFAULT_TIMESTEPS[stage]
+        ts = stage_steps.get(stage) or args.timesteps or DEFAULT_TIMESTEPS[stage]
         resume = eval_best_path(prev_dir) if prev_dir is not None else None
         # run_stage always returns a concrete Path; keep it in its own variable
         # so the type stays Path (not Path | None) for .name and plotting below.
-        run_dir, elapsed = run_stage(stage, run_name, ts, resume)
+        run_dir, elapsed = run_stage(stage, run_name, ts, resume, args.seed)
         results.append((stage, run_dir.name, elapsed))
 
         # Individual plots after every stage (including the first) so progress

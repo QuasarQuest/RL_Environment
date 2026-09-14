@@ -155,7 +155,7 @@ impl RewardConfig {
     pub const DEFAULT_TICK:           f32 = -0.0005;
     pub const DEFAULT_PICKUP:         f32 =  0.5;
     pub const DEFAULT_DEPOSIT:        f32 =  5.0;
-    pub const DEFAULT_OPTION_GAMMA:   f32 =  0.99;
+    pub const DEFAULT_OPTION_GAMMA:   f32 =  0.995;
 }
 
 impl Default for RewardConfig {

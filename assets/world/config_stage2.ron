@@ -16,7 +16,12 @@
         gold_clustering: ( clustered_fraction: 0.7, clump_size: (2, 3), radius: 1 ),
     ),
 
+    // Wait is only legal when no other option is (argmax policies otherwise stall on
+    // repeated Wait decisions — 2026-09-14 A/B: argmax Wait 47% → 0%, score +2.2).
+    wait_only_when_idle: true,
+
     // option_gamma is the per-tick discount; it MUST equal ppo.gamma (configs/ppo)
     // — one rate at two hierarchy levels, asserted at startup (training/train.py).
-    reward: ( tick: -0.0005, pickup: 0.5, deposit: 5.0, wall_hit: -0.01, option_gamma: 0.99 ),
+    // 0.995 beat 0.99 and 0.999 in the 2026-09-14 stage-1 A/B (3 seeds each).
+    reward: ( tick: -0.0005, pickup: 0.5, deposit: 5.0, wall_hit: -0.01, option_gamma: 0.995 ),
 )

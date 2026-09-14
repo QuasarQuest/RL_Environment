@@ -21,7 +21,7 @@ batch_size: 2048
 n_epochs: 4   # fewer epochs OK — target_kl=0.02 still terminates early
 
 # ── Discount & Advantage ──────────────────────────────────────────────────────
-gamma:      0.99
+gamma:      0.995  # must equal reward.option_gamma in assets/world/*.ron
 gae_lambda: 0.95
 
 # ── Clipping ──────────────────────────────────────────────────────────────────

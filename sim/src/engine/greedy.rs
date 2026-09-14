@@ -154,10 +154,10 @@ mod tests {
 
     #[test]
     fn wait_only_when_idle_demotes_wait_to_fallback() {
+        // The stage configs enable the flag (assets/world/config_stage*.ron).
         let text = std::fs::read_to_string(stage_config(1)).unwrap();
-        let path = std::env::temp_dir().join(format!("atb_wait_idle_{}.ron", std::process::id()));
-        std::fs::write(&path, text.replacen("reward:", "wait_only_when_idle: true,\n    reward:", 1)).unwrap();
-        let mut sim = SimCore::new_with_seed(path.to_str().unwrap(), Some(5));
+        assert!(text.contains("wait_only_when_idle: true"), "stage 1 config no longer enables the flag");
+        let mut sim = SimCore::new_with_seed(&stage_config(1), Some(5));
         for _ in 0..300 {
             let mask = sim.action_mask();
             let others = mask.iter().enumerate().any(|(a, &m)| m && a != ACTION_WAIT as usize);
@@ -166,7 +166,6 @@ mod tests {
             let (_, done) = sim.step_option(sim.greedy_action());
             if done { sim.reset(); }
         }
-        std::fs::remove_file(path).ok();
     }
 
     #[test]

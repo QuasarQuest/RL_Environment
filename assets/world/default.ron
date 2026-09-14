@@ -23,5 +23,9 @@
         ),
     ),
 
-    reward: ( tick: -0.0005, pickup: 0.5, deposit: 5.0, wall_hit: -0.01 ),
+    // Wait is only legal when no other option is (argmax policies otherwise stall on
+    // repeated Wait decisions — 2026-09-14 A/B: argmax Wait 47% → 0%, score +2.2).
+    wait_only_when_idle: true,
+
+    reward: ( tick: -0.0005, pickup: 0.5, deposit: 5.0, wall_hit: -0.01, option_gamma: 0.995 ),
 )
