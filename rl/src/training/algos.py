@@ -31,12 +31,12 @@ from stable_baselines3.common.base_class import BaseAlgorithm
 from stable_baselines3.common.type_aliases import GymEnv, Schedule
 
 try:
-    from sb3_contrib import MaskablePPO
+    from training.smdp import SmdpMaskablePPO
 
     _MASKABLE_AVAILABLE = True
 except ImportError:
     _MASKABLE_AVAILABLE = False
-    MaskablePPO = None  # type: ignore[assignment,misc]
+    SmdpMaskablePPO = None  # type: ignore[assignment,misc]
 
 
 # ---------------------------------------------------------------------------
@@ -91,7 +91,10 @@ PPO_SPEC = AlgoSpec(
 
 
 # ---------------------------------------------------------------------------
-# MaskablePPO — action masking via sb3-contrib.
+# MaskablePPO — action masking via sb3-contrib. Registered as SmdpMaskablePPO:
+# stock MaskablePPO training with an SMDP-aware, lower-overhead rollout loop
+# (batched γ^k timeout bootstraps, device-side observations — training/smdp.py).
+# Checkpoints stay plain MaskablePPO zips.
 #
 # Install: pip install sb3-contrib
 #
@@ -102,10 +105,10 @@ PPO_SPEC = AlgoSpec(
 
 
 def _make_maskable_spec() -> AlgoSpec:
-    assert MaskablePPO is not None  # only called when _MASKABLE_AVAILABLE
+    assert SmdpMaskablePPO is not None  # only called when _MASKABLE_AVAILABLE
     return AlgoSpec(
         name="maskable_ppo",
-        cls=MaskablePPO,
+        cls=SmdpMaskablePPO,
         policy="MlpPolicy",
         supports_discrete=True,
         supports_continuous=False,

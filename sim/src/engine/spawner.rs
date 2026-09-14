@@ -129,14 +129,19 @@ pub fn tick_spawns(
 
         // Collect all eligible free tiles once, then shuffle and take N.
         // Excludes tiles occupied by existing items or agents (so nothing ever stacks).
-        let mut candidates: Vec<GridPos> = (0..grid.height as i32)
-            .flat_map(|y| (0..grid.width as i32).map(move |x| GridPos::new(x, y)))
-            .filter(|p| {
-                grid.get(p.x, p.y) == Some(Tile::Free)
-                    && !blocked.contains(p)
-                    && !items.iter().any(|i| i.pos == *p)
-                    && !agents.iter().any(|a| a.pos == *p)
-            })
+        // Occupancy is rasterised once into a per-tile mask (instead of scanning every
+        // item and agent per tile); candidates keep row-major order, so the shuffle
+        // below sees exactly the same list.
+        let w = grid.width;
+        let mut occupied = vec![false; w * grid.height];
+        for p in items.iter().map(|i| i.pos).chain(agents.iter().map(|a| a.pos)).chain(blocked.iter().copied()) {
+            if grid.in_bounds(p.x, p.y) {
+                occupied[p.y as usize * w + p.x as usize] = true;
+            }
+        }
+        let mut candidates: Vec<GridPos> = grid.tiles().iter().zip(&occupied).enumerate()
+            .filter(|&(_, (&t, &occ))| t == Tile::Free && !occ)
+            .map(|(i, _)| GridPos::new((i % w) as i32, (i / w) as i32))
             .collect();
 
         candidates.shuffle(rng);
@@ -155,16 +160,27 @@ pub fn tick_spawns(
                 let mut seen_gen = vec![0u32; sizes.len()];
                 let mut gen = 0u32;
 
+                // Clump id per tile (usize::MAX = no gold there), so each candidate looks
+                // only at the (2r+1)² tiles around it instead of every gold on the map.
+                // The distinct-clump sum is order-independent, so the result is unchanged.
+                let h = grid.height as i32;
+                let mut comp_at = vec![usize::MAX; w * grid.height];
+                for (gi, g) in golds.iter().enumerate() {
+                    if grid.in_bounds(g.x, g.y) {
+                        comp_at[g.y as usize * w + g.x as usize] = comp_of[gi];
+                    }
+                }
+
                 let (mut near, mut rest): (Vec<GridPos>, Vec<GridPos>) = (Vec::new(), Vec::new());
                 for p in candidates {
                     gen += 1;
                     // Size of the clump this tile would form: itself plus every distinct
                     // existing clump it touches within `r`.
                     let mut resulting = 1usize;
-                    for (gi, g) in golds.iter().enumerate() {
-                        if (g.x - p.x).abs().max((g.y - p.y).abs()) <= r {
-                            let c = comp_of[gi];
-                            if seen_gen[c] != gen { seen_gen[c] = gen; resulting += sizes[c]; }
+                    for y in (p.y - r).max(0)..=(p.y + r).min(h - 1) {
+                        for x in (p.x - r).max(0)..=(p.x + r).min(w as i32 - 1) {
+                            let c = comp_at[y as usize * w + x as usize];
+                            if c != usize::MAX && seen_gen[c] != gen { seen_gen[c] = gen; resulting += sizes[c]; }
                         }
                     }
                     if resulting > max_clump { continue; }      // would overgrow → never place here

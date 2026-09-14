@@ -26,6 +26,10 @@ train:
   # Rendering runs in a non-blocking subprocess, so training never stalls on it.
   # Lower to e.g. 25_000 for more frequent refreshes.
   plot_freq: 100_000
+  # CUDA speed flags for the CNN extractor (no-ops on CPU): bf16 autocast (~2x faster
+  # PPO updates; A/B-checked against fp32) and channels_last conv layout.
+  amp: true
+  channels_last: true
 
 hydra:
   run:

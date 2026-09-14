@@ -9,6 +9,10 @@
 #     cp sim/atb.pyi rl/.venv/lib/python3.12/site-packages/atb/__init__.pyi
 # (re-copy after `maturin develop` rebuilds the package).
 
+import numpy as np
+import numpy.typing as npt
+
+
 class PyBatchEnv:
     def __init__(self, n_envs: int, config_path: str, seed: int | None = None) -> None: ...
     def n_envs(self) -> int: ...
@@ -21,6 +25,25 @@ class PyBatchEnv:
     def reset_batch(self, indices: list[int]) -> bytearray: ...
 
     # ── Step ───────────────────────────────────────────────────────────────
+    # Zero-copy step into caller-owned C-contiguous arrays (GIL released during the
+    # step). Pass bool arrays for dones/masks as `.view(np.uint8)`. `scores` holds each
+    # env's episode score after the step — read it for done envs before resetting.
+    def step_batch_into(
+        self,
+        actions: npt.NDArray[np.uint32],   # (n,)
+        obs: npt.NDArray[np.float32],      # (n, obs_total())
+        rews: npt.NDArray[np.float32],     # (n,)
+        dones: npt.NDArray[np.uint8],      # (n,)
+        masks: npt.NDArray[np.uint8],      # (n, action_size())
+        scores: npt.NDArray[np.uint32],    # (n,)
+    ) -> None: ...
+    # Parallel reset of every env with reset[i] != 0, writing into rows i of obs/masks.
+    def reset_flagged_into(
+        self,
+        reset: npt.NDArray[np.uint8],      # (n,)
+        obs: npt.NDArray[np.float32],      # (n, obs_total())
+        masks: npt.NDArray[np.uint8],      # (n, action_size())
+    ) -> None: ...
     # Returns (obs_bytearray, rewards, dones); reshape obs to (n_envs, obs_total()).
     def step_batch(
         self, actions: list[int]

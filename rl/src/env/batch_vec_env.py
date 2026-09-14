@@ -2,9 +2,17 @@
 
 Observation protocol
 --------------------
-Rust returns a flat bytearray of shape (n_envs * OBS_TOTAL * 4 bytes).
-np.frombuffer gives (n_envs, OBS_TOTAL) = (n_envs, 8692) — flat, not (C,H,W).
-AtbCnnExtractor in policy.py splits crop + minimap + cluster features internally.
+Zero-copy: the env owns preallocated numpy buffers (obs, rewards, dones, masks,
+scores) and Rust writes straight into them via step_batch_into/reset_flagged_into,
+with the GIL released during the Rayon step. Observations are flat
+(n_envs, OBS_TOTAL) = (n_envs, 8692); AtbCnnExtractor splits crop + minimap +
+cluster features internally.
+
+Two observation buffers alternate between steps, so the array returned by one step
+stays intact while the next step writes. SB3's stock rollout loop holds the previous
+step's obs (`_last_obs`) across the following env.step, so a single reused buffer
+would silently corrupt it. On CUDA machines the buffers are page-locked (pinned),
+which lets the policy's host→GPU upload skip a staging copy.
 
 Score tracking
 --------------
@@ -35,6 +43,7 @@ import time
 from typing import Any, cast
 
 import numpy as np
+import torch
 from gymnasium import spaces
 from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import VecEnv
@@ -44,11 +53,6 @@ from network.extractor import OBS_TOTAL as _OBS_TOTAL
 
 _OBS_DTYPE = np.float32
 _OBS_FLAT_SHAPE = (_OBS_TOTAL,)
-
-# Index of the RL agent (team 0) in the get_agents() tuple list.
-_RL_AGENT_IDX = 0
-# Index of the score field in the (x, y, team, gold_carried, score) tuple.
-_SCORE_FIELD = 4
 
 # Profiling: print sim/total ratio every N step_wait calls when enabled.
 _PROFILE_ENABLED = os.environ.get("ATB_PROFILE_STEPS", "0") == "1"
@@ -107,6 +111,14 @@ class BatchVecEnv(VecEnv):
         self._ep_rewards = np.zeros(n_envs, dtype=np.float32)
         self._ep_lengths = np.zeros(n_envs, dtype=np.int32)
 
+        # Rust writes into these (see module docstring).
+        self._obs_bufs = [self._host_buffer((n_envs, _OBS_TOTAL)) for _ in range(2)]
+        self._obs_flip = 0
+        self._rews = np.zeros(n_envs, dtype=np.float32)
+        self._dones = np.zeros(n_envs, dtype=bool)
+        self._masks = np.zeros((n_envs, ACTION_SIZE), dtype=bool)
+        self._scores = np.zeros(n_envs, dtype=np.uint32)
+
         self._pending_actions: np.ndarray | None = None
 
         # ── Profiling state ──────────────────────────────────────────────────
@@ -131,44 +143,34 @@ class BatchVecEnv(VecEnv):
         return self._batch
 
     @staticmethod
-    def _ba_to_obs(ba, n: int) -> np.ndarray:
-        """Zero-copy bytearray → (n, OBS_TOTAL) numpy array.
+    def _host_buffer(shape: tuple[int, ...]) -> np.ndarray:
+        """float32 host array; page-locked when CUDA is available (faster H2D upload)."""
+        if torch.cuda.is_available():
+            return torch.zeros(shape, dtype=torch.float32, pin_memory=True).numpy()
+        return np.zeros(shape, dtype=_OBS_DTYPE)
 
-        The returned array is a *view* over ``ba`` (numpy keeps ``ba`` alive via
-        ``.base``), and ``ba`` is writable since it is a bytearray — so callers
-        may patch reset rows in place (see step_wait's done-env handling).
-
-        Why no defensive copy: the Rust ``step_batch``/``reset_*`` calls hand back
-        a freshly-allocated bytearray every call (PyByteArray::new memcpies out of
-        the reused obs_flat buffer), so each step's view already owns independent,
-        Python-managed memory. SB3's rollout buffer copies obs into its own
-        preallocated storage on ``add()``, so nothing downstream aliases this view
-        across steps. An extra ``.copy()`` here would be a redundant ~2.6 MB/step
-        memcpy (n_envs=64 × 8692 × 4 B).
-        """
-        return np.frombuffer(ba, dtype=_OBS_DTYPE).reshape(n, _OBS_TOTAL)
-
-    def _rust_score(self, env_idx: int) -> float:
-        """Read the true episode score from Rust for env_idx."""
-        agents = self._batch.get_agents(env_idx)
-        return float(agents[_RL_AGENT_IDX][_SCORE_FIELD])
+    def _sync_masks(self) -> None:
+        """Copy the Rust batch's current masks into the mask buffer (after reset/reseed)."""
+        flat = np.asarray(self._batch.action_masks(), dtype=bool)
+        self._masks[:] = flat.reshape(self.num_envs, ACTION_SIZE)
 
     def _action_masks_all(self) -> np.ndarray:
         """Per-env action masks as a (n_envs, ACTION_SIZE) bool array.
 
-        Reflects the state after the most recent step_batch / reset (Rust keeps
-        the mask buffer in sync). MaskablePPO reaches this via env_method below.
+        Reflects the state after the most recent step / reset (Rust writes the mask
+        buffer in the same call). MaskablePPO reaches this via env_method below.
         """
-        flat = np.asarray(self._batch.action_masks(), dtype=bool)
-        return flat.reshape(self.num_envs, ACTION_SIZE)
+        return self._masks
 
     # ── VecEnv ─────────────────────────────────────────────────────────────────
 
     def reset(self) -> np.ndarray:
-        obs_ba = self._batch.reset_all()
+        obs = self._obs_bufs[self._obs_flip]
+        obs[:] = np.frombuffer(self._batch.reset_all(), dtype=_OBS_DTYPE).reshape(self.num_envs, _OBS_TOTAL)
+        self._sync_masks()
         self._ep_rewards[:] = 0.0
         self._ep_lengths[:] = 0
-        return self._ba_to_obs(obs_ba, self.num_envs)
+        return obs
 
     def step_async(self, actions: np.ndarray) -> None:
         self._pending_actions = actions
@@ -178,22 +180,29 @@ class BatchVecEnv(VecEnv):
 
         t_wait_start = time.perf_counter() if _PROFILE_ENABLED else 0.0
 
+        # Alternate obs buffers so the previous step's returned array stays valid.
+        self._obs_flip ^= 1
+        obs = self._obs_bufs[self._obs_flip]
+        actions = np.ascontiguousarray(self._pending_actions, dtype=np.uint32).reshape(self.num_envs)
+
         t_sim_start = time.perf_counter() if _PROFILE_ENABLED else 0.0
-        obs_ba, rews, dones = self._batch.step_batch(self._pending_actions.tolist())
+        self._batch.step_batch_into(actions, obs, self._rews, self._dones.view(np.uint8),
+                                    self._masks.view(np.uint8), self._scores)
         if _PROFILE_ENABLED:
             self._t_sim += time.perf_counter() - t_sim_start
 
         self._pending_actions = None
 
-        obs = self._ba_to_obs(obs_ba, self.num_envs)
-        rews = np.array(rews, dtype=np.float32)
-        dones = np.array(dones, dtype=bool)
+        # Copies: SB3 keeps `dones` across steps (as episode starts) and VecNormalize
+        # keeps raw rewards; both buffers are overwritten by the next step.
+        rews = self._rews.copy()
+        dones = self._dones.copy()
 
         self._ep_rewards += rews
         self._ep_lengths += 1
 
         infos: list[dict[str, Any]] = [{} for _ in range(self.num_envs)]
-        done_idx = np.where(dones)[0]
+        done_idx = np.flatnonzero(dones)
         for i in done_idx:
             infos[i]["terminal_observation"] = obs[i].copy()
             # Every episode end is a match-timer truncation (see module docstring),
@@ -204,21 +213,16 @@ class BatchVecEnv(VecEnv):
                 "r": float(self._ep_rewards[i]),
                 "l": int(self._ep_lengths[i]),
             }
-            # Read true score from Rust before reset.
-            infos[i]["score"] = self._rust_score(int(i))
+            # True score, written by Rust in the same step call (before the reset below).
+            infos[i]["score"] = float(self._scores[i])
 
             self._ep_rewards[i] = 0.0
             self._ep_lengths[i] = 0
 
-        # One FFI call for all done envs instead of one per env — reset_env's own
-        # work is cheap, the per-call overhead isn't (see BatchEnv::reset_batch).
+        # One parallel reset for all done envs, writing their fresh obs/masks in place.
         if len(done_idx) > 0:
-            new_ba = self._batch.reset_batch(done_idx.tolist())
-            new_obs = np.frombuffer(new_ba, dtype=_OBS_DTYPE).reshape(len(done_idx), _OBS_TOTAL)
-            obs[done_idx] = new_obs
+            self._batch.reset_flagged_into(self._dones.view(np.uint8), obs, self._masks.view(np.uint8))
 
-        # No defensive copy — see _ba_to_obs: obs is a view over this step's
-        # freshly-allocated bytearray, and SB3 copies it into the rollout buffer.
         result = obs, rews, dones, infos
 
         if _PROFILE_ENABLED:
@@ -306,6 +310,7 @@ class BatchVecEnv(VecEnv):
             import atb
             self._batch = atb.PyBatchEnv(self.num_envs, self._config_path, seed)
             self._seed = seed
+            self._sync_masks()
         if self._seed is None:
             return [None] * self.num_envs
         return [self._seed + i for i in range(self.num_envs)]

@@ -32,6 +32,8 @@
 //   obs_ba, rews, dones = env.step_batch(actions_list)   # bytearray, list[float], list[bool]
 //   obs  = np.frombuffer(obs_ba, dtype=np.float32).reshape(N, T)
 
+use pyo3::buffer::{Element, PyBuffer};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyByteArray;
 
@@ -56,6 +58,56 @@ impl PyBatchEnv {
         };
         PyByteArray::new(py, bytes)
     }
+}
+
+/// Raw view of a caller-owned Python buffer (numpy array) for in-place writes.
+/// Validated: exact length, C-contiguous, writable (unless `read_only`).
+struct RawSlice<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+impl<T: Element> RawSlice<T> {
+    fn new(buf: &PyBuffer<T>, len: usize, name: &str, read_only: bool) -> PyResult<Self> {
+        if buf.item_count() != len {
+            return Err(PyValueError::new_err(format!("{name}: expected {len} items, got {}", buf.item_count())));
+        }
+        if !buf.is_c_contiguous() {
+            return Err(PyValueError::new_err(format!("{name}: buffer must be C-contiguous")));
+        }
+        if !read_only && buf.readonly() {
+            return Err(PyValueError::new_err(format!("{name}: buffer must be writable")));
+        }
+        Ok(Self { ptr: buf.buf_ptr() as *mut T, len })
+    }
+
+    /// SAFETY: the backing PyBuffer must outlive the returned slice.
+    unsafe fn slice<'a>(&self) -> &'a [T] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+
+    /// SAFETY: the backing PyBuffer must outlive the returned slice, and no other
+    /// live slice may overlap it (see `ensure_disjoint`).
+    unsafe fn slice_mut<'a>(&self) -> &'a mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    fn byte_range(&self) -> (usize, usize) {
+        let start = self.ptr as usize;
+        (start, start + self.len * std::mem::size_of::<T>())
+    }
+}
+
+/// Reject overlapping output buffers — writing through two aliased `&mut` slices is UB.
+fn ensure_disjoint(ranges: &[(usize, usize)]) -> PyResult<()> {
+    for (i, a) in ranges.iter().enumerate() {
+        for b in &ranges[i + 1..] {
+            if a.0 < b.1 && b.0 < a.1 && a.0 != a.1 && b.0 != b.1 {
+                return Err(PyValueError::new_err("output buffers must not overlap"));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[pymethods]
@@ -102,6 +154,66 @@ impl PyBatchEnv {
     }
 
     // ── Step ──────────────────────────────────────────────────────────────────
+
+    /// Zero-copy step: writes into caller-owned numpy arrays instead of returning new
+    /// objects, with the GIL released while the Rayon step runs.
+    ///
+    ///   actions : uint32  (n,)                    read
+    ///   obs     : float32 (n, obs_total())         written
+    ///   rews    : float32 (n,)                     written
+    ///   dones   : uint8   (n,)   — pass bool_array.view(np.uint8)
+    ///   masks   : uint8   (n, action_size())     — pass bool_array.view(np.uint8)
+    ///   scores  : uint32  (n,)   episode score after this step (read before resetting)
+    ///
+    /// Same results as step_batch (verified by rl/tests/sim_fingerprint.py).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_into(
+        &mut self,
+        py: Python<'_>,
+        actions: PyBuffer<u32>,
+        obs: PyBuffer<f32>,
+        rews: PyBuffer<f32>,
+        dones: PyBuffer<u8>,
+        masks: PyBuffer<u8>,
+        scores: PyBuffer<u32>,
+    ) -> PyResult<()> {
+        let n = self.inner.n_envs();
+        let a = RawSlice::new(&actions, n, "actions", true)?;
+        let o = RawSlice::new(&obs, n * OBS_TOTAL, "obs", false)?;
+        let r = RawSlice::new(&rews, n, "rews", false)?;
+        let d = RawSlice::new(&dones, n, "dones", false)?;
+        let m = RawSlice::new(&masks, n * ACTION_SIZE, "masks", false)?;
+        let s = RawSlice::new(&scores, n, "scores", false)?;
+        ensure_disjoint(&[o.byte_range(), r.byte_range(), d.byte_range(), m.byte_range(), s.byte_range()])?;
+        // SAFETY: lengths/contiguity/writability validated above; the PyBuffers (owned
+        // by this frame until it returns) keep the memory alive; outputs are disjoint.
+        let (a, o, r, d, m, s) = unsafe { (a.slice(), o.slice_mut(), r.slice_mut(), d.slice_mut(), m.slice_mut(), s.slice_mut()) };
+        let inner = &mut self.inner;
+        py.detach(move || inner.step_batch_into(a, o, r, d, m, s));
+        Ok(())
+    }
+
+    /// Zero-copy parallel reset of every env with `reset[i] != 0`, writing each fresh
+    /// obs/mask into row i of `obs` (float32 (n, obs_total())) and `masks`
+    /// (uint8 (n, action_size())). Other rows are untouched.
+    pub fn reset_flagged_into(
+        &mut self,
+        py: Python<'_>,
+        reset: PyBuffer<u8>,
+        obs: PyBuffer<f32>,
+        masks: PyBuffer<u8>,
+    ) -> PyResult<()> {
+        let n = self.inner.n_envs();
+        let f = RawSlice::new(&reset, n, "reset", true)?;
+        let o = RawSlice::new(&obs, n * OBS_TOTAL, "obs", false)?;
+        let m = RawSlice::new(&masks, n * ACTION_SIZE, "masks", false)?;
+        ensure_disjoint(&[o.byte_range(), m.byte_range()])?;
+        // SAFETY: as in step_batch_into.
+        let (f, o, m) = unsafe { (f.slice(), o.slice_mut(), m.slice_mut()) };
+        let inner = &mut self.inner;
+        py.detach(move || inner.reset_flagged_into(f, o, m));
+        Ok(())
+    }
 
     /// Step all envs in parallel. Returns (obs_bytearray, rewards, dones).
     ///

@@ -116,8 +116,24 @@ class AtbCnnExtractor(BaseFeaturesExtractor):
       cat([256, 128, 32]) → Linear(416→features_dim) → LayerNorm → ReLU
     """
 
-    def __init__(self, observation_space: gym.spaces.Box, features_dim: int = 256):
+    def __init__(
+            self,
+            observation_space: gym.spaces.Box,
+            features_dim: int = 256,
+            amp: bool = True,
+            channels_last: bool = True,
+    ):
+        """
+        amp          : run the CNN/linear trunk under bf16 autocast on CUDA (output is
+                       cast back to float32, so heads, log-probs and losses stay fp32).
+                       Measured 28.8 → 14.9 ms per PPO gradient step (batch 2048).
+        channels_last: NHWC conv layout — the cuDNN fast path for mixed precision.
+                       With amp: 14.9 → 9.8 ms per gradient step.
+        Both are no-ops on CPU (e.g. ONNX export, the trace recorder).
+        """
         super().__init__(observation_space, features_dim)
+        self.amp = amp
+        self.channels_last = channels_last
 
         # ── Crop CNN ──────────────────────────────────────────────────────────
         # 4 convs: 25×25 → 25×25 → 25×25 → 13×13 → 7×7
@@ -167,6 +183,11 @@ class AtbCnnExtractor(BaseFeaturesExtractor):
             nn.ReLU(),
         )
 
+        # Conv weights switch to NHWC lazily on the first CUDA forward: SB3's orthogonal
+        # init (policy _build, after this constructor) cannot handle NHWC strides. The
+        # conversion keeps the same Parameter objects, so an existing optimizer is fine.
+        self._nhwc_weights = False
+
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
         crop = obs[:, :OBS_CROP_DIM].reshape(-1, OBS_CHANNELS, OBS_CROP_H, OBS_CROP_W)
         mm = obs[:, OBS_CROP_DIM:OBS_CROP_DIM + MM_DIM].reshape(-1, MM_CHANNELS, MM_H, MM_W)
@@ -176,8 +197,19 @@ class AtbCnnExtractor(BaseFeaturesExtractor):
         # fails graph analysis. A concrete end keeps the shape static for tract.
         cl = obs[:, OBS_CROP_DIM + MM_DIM:OBS_CROP_DIM + MM_DIM + CLUSTER_FEATURES]
 
-        crop_feat = self.crop_head(self.crop_cnn(crop))
-        mm_feat = self.mm_head(self.mm_cnn(mm))
-        cl_feat = self.cluster_head(cl)
+        fast = obs.is_cuda
+        if fast and self.channels_last:
+            if not self._nhwc_weights:
+                for conv in (m for m in self.modules() if isinstance(m, nn.Conv2d)):
+                    conv.weight.data = conv.weight.data.contiguous(memory_format=torch.channels_last)
+                self._nhwc_weights = True
+            crop = crop.contiguous(memory_format=torch.channels_last)
+            mm = mm.contiguous(memory_format=torch.channels_last)
 
-        return self.fusion(torch.cat([crop_feat, mm_feat, cl_feat], dim=1))
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=fast and self.amp):
+            crop_feat = self.crop_head(self.crop_cnn(crop))
+            mm_feat = self.mm_head(self.mm_cnn(mm))
+            cl_feat = self.cluster_head(cl)
+            fused = self.fusion(torch.cat([crop_feat, mm_feat, cl_feat], dim=1))
+
+        return fused.float()

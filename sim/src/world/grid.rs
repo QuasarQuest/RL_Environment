@@ -46,6 +46,12 @@ impl Grid {
         })
     }
 
+    /// Row-major tile slice (`y * width + x`) — for hot loops that index tiles directly.
+    #[inline]
+    pub fn tiles(&self) -> &[Tile] {
+        &self.tiles
+    }
+
     /// Direct tile read without bounds check — caller must guarantee in-bounds.
     #[inline]
     pub(crate) unsafe fn get_unchecked(&self, x: i32, y: i32) -> Tile {

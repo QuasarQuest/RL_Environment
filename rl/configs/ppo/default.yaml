@@ -2,12 +2,16 @@
 # @package ppo
 #
 # PPO Hyperparameters — RTX 5090 Laptop (24 GB VRAM), OBS_TOTAL=8692.
-# Slim architecture v2 (~1.47M params). On this GPU training is env-stepping-
-# bound, not GPU-update-bound: 8x batch_size/4x n_steps left FPS unchanged
-# (~8k), while raising n_envs 128->512 got ~+25% (sub-linear — rollout
-# collection doesn't scale cleanly with env count). Tune n_envs first; only
-# reach for batch_size/n_epochs once GPU util stops sitting idle between
-# update bursts (check with rl/scripts/profile_training.py).
+# Slim architecture v2 (~1.47M params).
+#
+# Throughput (2026-09-14, rl/scripts/bench_train_loop.py, stage 1): 20.7k decisions/s
+# at 128 envs, 24.2k at 512 (was ~8k before the sim/FFI/AMP/rollout-loop work). The
+# PPO update is now the bottleneck (~50-60% of wall time): with bf16 + channels_last
+# a sample costs ~5 us per epoch at ANY minibatch size (GPU is compute-saturated), so
+# n_epochs=4 caps the loop near ~48k decisions/s no matter how fast rollouts get.
+# The remaining big levers change learning and need an A/B: n_epochs, network cost
+# (the two full-resolution 25x25 convs), observation size (43% of OBS_TOTAL is
+# broadcast scalars; also the host->GPU copy).
 
 # ── Rollout ───────────────────────────────────────────────────────────────────
 n_steps: 256

@@ -7,12 +7,71 @@
 // (Previously this lived in engine/enemy.rs alongside scripted-enemy AI; combat
 // was removed for the single-agent gold rush, so only the navigation half remains.)
 
-use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::cell::RefCell;
+use std::collections::{BinaryHeap, VecDeque};
 use std::cmp::Reverse;
 
 use crate::entity::agent::{AgentState, Action, Dir};
 use crate::world::coords::GridPos;
 use crate::world::grid::Grid;
+
+// ── Search scratch ─────────────────────────────────────────────────────────────
+//
+// BFS and A* run once or more per decision on every Rayon thread, so they work on a
+// per-thread scratch instead of allocating: a walkability mask padded with a
+// one-tile non-walkable border (neighbor lookups need no bounds checks), a flat
+// queue, and flat g-score / back-pointer arrays indexed by tile (instead of hash
+// maps keyed by GridPos). Search order and tie-breaking are unchanged, so results
+// are identical to the reference implementations kept in the tests below.
+
+type OpenEntry = (Reverse<i32>, Reverse<i32>, i32, GridPos);
+
+#[derive(Default)]
+struct Scratch {
+    walk:  Vec<bool>,   // (w+2) × (h+2), padded border = false
+    queue: Vec<u32>,    // BFS queue of padded indices
+    g:     Vec<i32>,    // A* g-score per tile (row-major w × h)
+    came:  Vec<u32>,    // A* back-pointer per tile (row-major index, u32::MAX = none)
+    open:  BinaryHeap<OpenEntry>,
+}
+
+thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
+const NO_PARENT: u32 = u32::MAX;
+
+/// Fill `walk` with the padded walkability mask of `grid`; returns the padded width.
+fn fill_padded_walk(grid: &Grid, walk: &mut Vec<bool>) -> usize {
+    let (w, h) = (grid.width, grid.height);
+    let pw = w + 2;
+    walk.clear();
+    walk.resize(pw * (h + 2), false);
+    for (row, tiles) in grid.tiles().chunks_exact(w).enumerate() {
+        let start = (row + 1) * pw + 1;
+        for (dst, t) in walk[start..start + w].iter_mut().zip(tiles) {
+            *dst = t.is_walkable();
+        }
+    }
+    pw
+}
+
+/// Legal move from padded index `pi` by (dx, dy): target walkable, and a diagonal
+/// additionally needs both adjacent cardinals clear (same rule as `diagonal_clear`).
+#[inline(always)]
+fn padded_step_ok(walk: &[bool], pw: usize, pi: usize, dx: i32, dy: i32) -> Option<usize> {
+    let ni = (pi as isize + dy as isize * pw as isize + dx as isize) as usize;
+    if !walk[ni] {
+        return None;
+    }
+    if dx != 0 && dy != 0
+        && !(walk[(pi as isize + dx as isize) as usize]
+            && walk[(pi as isize + dy as isize * pw as isize) as usize])
+    {
+        return None;
+    }
+    Some(ni)
+}
 
 // Chebyshev distance — admissible heuristic for 8-directional movement where a
 // diagonal step costs the same as a cardinal step.
@@ -32,48 +91,6 @@ const DIRS: [(i32, i32, Dir); 8] = [
     (-1, -1, Dir::SW),
 ];
 
-fn is_walkable(grid: &Grid, x: i32, y: i32) -> bool {
-    grid.get(x, y).is_some_and(|t| t.is_walkable())
-}
-
-// Diagonal moves require both adjacent cardinal tiles to be walkable so the agent
-// can't slip through diagonal wall gaps.
-fn diagonal_clear(grid: &Grid, fx: i32, fy: i32, dx: i32, dy: i32) -> bool {
-    is_walkable(grid, fx + dx, fy) && is_walkable(grid, fx, fy + dy)
-}
-
-// All legal 8-connected neighbors of `from`: walkable tiles, with a diagonal blocked
-// unless both adjacent cardinals are clear. Shared by A* and dist_field's BFS so the
-// two always agree on exactly which moves exist.
-fn walkable_neighbors(grid: &Grid, from: GridPos) -> impl Iterator<Item = GridPos> + '_ {
-    DIRS.iter().filter_map(move |&(dx, dy, _)| {
-        if dx != 0 && dy != 0 && !diagonal_clear(grid, from.x, from.y, dx, dy) {
-            return None;
-        }
-        let (nx, ny) = (from.x + dx, from.y + dy);
-        is_walkable(grid, nx, ny).then(|| GridPos::new(nx, ny))
-    })
-}
-
-// Follow the back-pointers from goal to start, yielding the start→goal path with
-// start excluded (the agent already stands there).
-fn reconstruct_path(
-    came_from: &HashMap<GridPos, GridPos>,
-    start: GridPos,
-    goal: GridPos,
-) -> VecDeque<GridPos> {
-    let mut path = VecDeque::new();
-    let mut cur = goal;
-    while cur != start {
-        path.push_front(cur);
-        match came_from.get(&cur) {
-            Some(&prev) => cur = prev,
-            None => break,
-        }
-    }
-    path
-}
-
 fn astar(grid: &Grid, start: GridPos, goal: GridPos) -> VecDeque<GridPos> {
     if start == goal {
         return VecDeque::new();
@@ -87,35 +104,64 @@ fn astar(grid: &Grid, start: GridPos, goal: GridPos) -> VecDeque<GridPos> {
     let (sdx, sdy) = (start.x - goal.x, start.y - goal.y);
     let deviation = |n: GridPos| ((n.x - goal.x) * sdy - sdx * (n.y - goal.y)).abs();
 
-    // Open set ordered by (f-score, deviation) ascending — Reverse flips Rust's
-    // max-heap so the cheapest node pops first. f = g + heuristic estimate to goal.
-    // Each entry also carries its g so we can skip stale duplicates a node left in the
-    // heap from before a cheaper route to it was found.
-    let mut open = BinaryHeap::new();
-    let mut came_from: HashMap<GridPos, GridPos> = HashMap::new();
-    let mut g_score: HashMap<GridPos, i32> = HashMap::new();
+    SCRATCH.with_borrow_mut(|s| {
+        let w = grid.width;
+        let pw = fill_padded_walk(grid, &mut s.walk);
+        let n_tiles = w * grid.height;
+        s.g.clear();
+        s.g.resize(n_tiles, i32::MAX);
+        s.came.clear();
+        s.came.resize(n_tiles, NO_PARENT);
+        let tile = |p: GridPos| p.y as usize * w + p.x as usize;
+        let padded = |p: GridPos| (p.y as usize + 1) * pw + p.x as usize + 1;
 
-    g_score.insert(start, 0);
-    open.push((Reverse(chebyshev(start, goal)), Reverse(deviation(start)), 0, start));
+        // Open set ordered by (f-score, deviation) ascending — Reverse flips Rust's
+        // max-heap so the cheapest node pops first. f = g + heuristic estimate to goal.
+        // Each entry also carries its g so we can skip stale duplicates a node left in
+        // the heap from before a cheaper route to it was found. The tuple is totally
+        // ordered, so pop order does not depend on push order.
+        let open = &mut s.open;
+        open.clear();
+        s.g[tile(start)] = 0;
+        open.push((Reverse(chebyshev(start, goal)), Reverse(deviation(start)), 0, start));
 
-    while let Some((_, _, g, current)) = open.pop() {
-        if current == goal {
-            return reconstruct_path(&came_from, start, goal);
-        }
-        if g > g_score[&current] {
-            continue; // a cheaper route to `current` was already expanded
-        }
-        for neighbor in walkable_neighbors(grid, current) {
-            let tentative_g = g + 1;
-            if tentative_g < *g_score.get(&neighbor).unwrap_or(&i32::MAX) {
-                g_score.insert(neighbor, tentative_g);
-                came_from.insert(neighbor, current);
-                let f = tentative_g + chebyshev(neighbor, goal);
-                open.push((Reverse(f), Reverse(deviation(neighbor)), tentative_g, neighbor));
+        while let Some((_, _, g, current)) = open.pop() {
+            if current == goal {
+                // Follow the back-pointers from goal to start, yielding the start→goal
+                // path with start excluded (the agent already stands there).
+                let mut path = VecDeque::new();
+                let mut cur = goal;
+                while cur != start {
+                    path.push_front(cur);
+                    match s.came[tile(cur)] {
+                        NO_PARENT => break,
+                        prev => cur = GridPos::new((prev as usize % w) as i32, (prev as usize / w) as i32),
+                    }
+                }
+                return path;
+            }
+            let ci = tile(current);
+            if g > s.g[ci] {
+                continue; // a cheaper route to `current` was already expanded
+            }
+            let cpi = padded(current);
+            for &(dx, dy, _) in &DIRS {
+                if padded_step_ok(&s.walk, pw, cpi, dx, dy).is_none() {
+                    continue;
+                }
+                let neighbor = GridPos::new(current.x + dx, current.y + dy);
+                let ni = tile(neighbor);
+                let tentative_g = g + 1;
+                if tentative_g < s.g[ni] {
+                    s.g[ni] = tentative_g;
+                    s.came[ni] = ci as u32;
+                    let f = tentative_g + chebyshev(neighbor, goal);
+                    open.push((Reverse(f), Reverse(deviation(neighbor)), tentative_g, neighbor));
+                }
             }
         }
-    }
-    VecDeque::new() // no path found
+        VecDeque::new() // no path found
+    })
 }
 
 /// Breadth-first true-movement distance from `start` to every walkable tile, using
@@ -128,26 +174,44 @@ fn astar(grid: &Grid, start: GridPos, goal: GridPos) -> VecDeque<GridPos> {
 /// distance the policy sees in its cluster features — unlike Chebyshev it accounts
 /// for walls, so a region that is near in straight-line but walled off reads as far.
 pub fn dist_field(grid: &Grid, start: GridPos) -> Vec<i32> {
-    let (w, h) = (grid.width as i32, grid.height as i32);
-    let mut dist = vec![-1i32; (w * h) as usize];
-    if !is_walkable(grid, start.x, start.y) {
-        return dist;
+    let mut dist = Vec::new();
+    dist_field_into(grid, start, &mut dist);
+    dist
+}
+
+/// `dist_field` writing into a caller-owned buffer (resized to `width × height`), so
+/// the per-decision observation build reuses one allocation.
+pub fn dist_field_into(grid: &Grid, start: GridPos, dist: &mut Vec<i32>) {
+    let (w, h) = (grid.width, grid.height);
+    dist.clear();
+    dist.resize(w * h, -1);
+    if !grid.is_walkable(start.x, start.y) {
+        return;
     }
-    let idx = |x: i32, y: i32| (y as usize) * grid.width + x as usize;
-    let mut q = VecDeque::new();
-    dist[idx(start.x, start.y)] = 0;
-    q.push_back(start);
-    while let Some(c) = q.pop_front() {
-        let d = dist[idx(c.x, c.y)];
-        for n in walkable_neighbors(grid, c) {
-            let ni = idx(n.x, n.y);
-            if dist[ni] == -1 {
-                dist[ni] = d + 1;
-                q.push_back(n);
+    SCRATCH.with_borrow_mut(|s| {
+        let pw = fill_padded_walk(grid, &mut s.walk);
+        let q = &mut s.queue;
+        q.clear();
+        dist[start.y as usize * w + start.x as usize] = 0;
+        q.push(((start.y as usize + 1) * pw + start.x as usize + 1) as u32);
+        let mut head = 0;
+        while head < q.len() {
+            let pi = q[head] as usize;
+            head += 1;
+            // Padded → row-major tile index: the border adds one row and one column.
+            let (px, py) = (pi % pw, pi / pw);
+            let d = dist[(py - 1) * w + (px - 1)];
+            for &(dx, dy, _) in &DIRS {
+                let Some(ni) = padded_step_ok(&s.walk, pw, pi, dx, dy) else { continue };
+                let oi = (py as isize - 1 + dy as isize) as usize * w
+                    + (px as isize - 1 + dx as isize) as usize;
+                if dist[oi] == -1 {
+                    dist[oi] = d + 1;
+                    q.push(ni as u32);
+                }
             }
         }
-    }
-    dist
+    });
 }
 
 /// Path distance (from a `dist_field`) to `p`, or `None` if `p` is OOB/unreachable.
@@ -221,6 +285,121 @@ pub fn navigate_action(
 mod tests {
     use super::*;
     use crate::world::tile::Tile;
+    use rand::rngs::SmallRng;
+    use rand::{RngExt, SeedableRng};
+    use std::collections::HashMap;
+
+    // ── Reference implementations ─────────────────────────────────────────────
+    // The original, allocation-heavy BFS and A* (hash maps keyed by GridPos, bounds-
+    // checked neighbor iteration). The optimized versions above must match them
+    // exactly on random maps — same distances, same paths (tie-breaks included).
+
+    fn ref_walkable(grid: &Grid, x: i32, y: i32) -> bool {
+        grid.get(x, y).is_some_and(|t| t.is_walkable())
+    }
+
+    fn ref_neighbors(grid: &Grid, from: GridPos) -> impl Iterator<Item = GridPos> + '_ {
+        DIRS.iter().filter_map(move |&(dx, dy, _)| {
+            if dx != 0 && dy != 0
+                && !(ref_walkable(grid, from.x + dx, from.y) && ref_walkable(grid, from.x, from.y + dy))
+            {
+                return None;
+            }
+            let (nx, ny) = (from.x + dx, from.y + dy);
+            ref_walkable(grid, nx, ny).then(|| GridPos::new(nx, ny))
+        })
+    }
+
+    fn ref_dist_field(grid: &Grid, start: GridPos) -> Vec<i32> {
+        let mut dist = vec![-1i32; grid.width * grid.height];
+        if !ref_walkable(grid, start.x, start.y) {
+            return dist;
+        }
+        let idx = |p: GridPos| p.y as usize * grid.width + p.x as usize;
+        let mut q = VecDeque::new();
+        dist[idx(start)] = 0;
+        q.push_back(start);
+        while let Some(c) = q.pop_front() {
+            let d = dist[idx(c)];
+            for n in ref_neighbors(grid, c) {
+                if dist[idx(n)] == -1 {
+                    dist[idx(n)] = d + 1;
+                    q.push_back(n);
+                }
+            }
+        }
+        dist
+    }
+
+    fn ref_astar(grid: &Grid, start: GridPos, goal: GridPos) -> VecDeque<GridPos> {
+        if start == goal {
+            return VecDeque::new();
+        }
+        let (sdx, sdy) = (start.x - goal.x, start.y - goal.y);
+        let deviation = |n: GridPos| ((n.x - goal.x) * sdy - sdx * (n.y - goal.y)).abs();
+        let mut open = BinaryHeap::new();
+        let mut came_from: HashMap<GridPos, GridPos> = HashMap::new();
+        let mut g_score: HashMap<GridPos, i32> = HashMap::new();
+        g_score.insert(start, 0);
+        open.push((Reverse(chebyshev(start, goal)), Reverse(deviation(start)), 0, start));
+        while let Some((_, _, g, current)) = open.pop() {
+            if current == goal {
+                let mut path = VecDeque::new();
+                let mut cur = goal;
+                while cur != start {
+                    path.push_front(cur);
+                    match came_from.get(&cur) {
+                        Some(&prev) => cur = prev,
+                        None => break,
+                    }
+                }
+                return path;
+            }
+            if g > g_score[&current] {
+                continue;
+            }
+            for neighbor in ref_neighbors(grid, current) {
+                let tentative_g = g + 1;
+                if tentative_g < *g_score.get(&neighbor).unwrap_or(&i32::MAX) {
+                    g_score.insert(neighbor, tentative_g);
+                    came_from.insert(neighbor, current);
+                    let f = tentative_g + chebyshev(neighbor, goal);
+                    open.push((Reverse(f), Reverse(deviation(neighbor)), tentative_g, neighbor));
+                }
+            }
+        }
+        VecDeque::new()
+    }
+
+    fn random_grid(rng: &mut SmallRng, w: usize, h: usize, density: f64) -> Grid {
+        let mut grid = Grid::new(w, h);
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                if rng.random_bool(density) {
+                    grid.set(x, y, Tile::Obstacle);
+                }
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn optimized_bfs_and_astar_match_reference_on_random_maps() {
+        let mut rng = SmallRng::seed_from_u64(0xA57A);
+        let mut reused = Vec::new();
+        for case in 0..400 {
+            let (w, h) = (rng.random_range(1..60usize), rng.random_range(1..60usize));
+            let grid = random_grid(&mut rng, w, h, [0.0, 0.15, 0.3, 0.45][case % 4]);
+            for _ in 0..6 {
+                let a = GridPos::new(rng.random_range(0..w as i32), rng.random_range(0..h as i32));
+                let b = GridPos::new(rng.random_range(0..w as i32), rng.random_range(0..h as i32));
+                assert_eq!(dist_field(&grid, a), ref_dist_field(&grid, a), "BFS mismatch case {case}");
+                dist_field_into(&grid, a, &mut reused);
+                assert_eq!(reused, ref_dist_field(&grid, a), "BFS (reused buffer) mismatch case {case}");
+                assert_eq!(astar(&grid, a, b), ref_astar(&grid, a, b), "A* mismatch case {case} {a:?}->{b:?}");
+            }
+        }
+    }
 
     fn agent_at(pos: GridPos) -> AgentState {
         AgentState {

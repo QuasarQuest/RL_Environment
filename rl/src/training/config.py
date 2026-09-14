@@ -82,6 +82,10 @@ class TrainConfig:
     # Regenerate this run's plots every N env steps during training (0 = only at
     # stage end). Non-blocking; see callbacks/plotting.py.
     plot_freq: int = 0
+    # Extractor speed flags (network/extractor.py): bf16 autocast and NHWC convs on
+    # CUDA. No-ops on CPU. amp changes numerics slightly (A/B-checked against fp32).
+    amp: bool = True
+    channels_last: bool = True
 
 
 # ---------------------------------------------------------------------------

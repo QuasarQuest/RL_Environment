@@ -170,6 +170,88 @@ impl BatchEnv {
         (&self.rews, &self.dones)
     }
 
+    /// `step_batch` writing straight into caller-owned buffers (Python numpy/pinned
+    /// memory, see pyo3.rs `step_batch_into`) instead of the internal ones — no
+    /// per-step allocation and no copy-out at the FFI boundary. Row layouts match
+    /// `step_batch`; `dones`/`masks` are 0/1 bytes. `scores[i]` is env i's episode
+    /// score after this step (read it for done envs before resetting them).
+    /// The internal mask/reward/done buffers and telemetry are kept in sync, so the
+    /// accessor methods stay valid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batch_into(
+        &mut self,
+        actions: &[u32],
+        obs:     &mut [f32],
+        rews:    &mut [f32],
+        dones:   &mut [u8],
+        masks:   &mut [u8],
+        scores:  &mut [u32],
+    ) {
+        let n = self.envs.len();
+        assert!(actions.len() == n && obs.len() == n * OBS_TOTAL && rews.len() == n
+            && dones.len() == n && masks.len() == n * ACTION_SIZE && scores.len() == n,
+            "step_batch_into: buffer sizes do not match n_envs={n}");
+
+        self.envs
+            .par_iter_mut()
+            .zip(actions.par_iter())
+            .zip(obs.par_chunks_mut(OBS_TOTAL))
+            .zip(masks.par_chunks_mut(ACTION_SIZE))
+            .zip(rews.par_iter_mut())
+            .zip(dones.par_iter_mut())
+            .zip(scores.par_iter_mut())
+            .for_each(|((((((env, &a), obs_slot), mask_slot), rew), done), score)| {
+                let (r, d) = env.step_option(a);
+                obs_slot.copy_from_slice(&env.obs_buf);
+                for (dst, &m) in mask_slot.iter_mut().zip(env.action_mask().iter()) {
+                    *dst = m as u8;
+                }
+                *rew   = r;
+                *done  = d as u8;
+                *score = env.agents[0].score;
+            });
+
+        for (i, env) in self.envs.iter().enumerate() {
+            let t = env.last_decision();
+            self.dec_dist[i]         = t.chosen_dist;
+            self.dec_is_cluster[i]   = t.is_cluster;
+            self.dec_own_has_gold[i] = t.own_has_gold;
+            self.dec_skipped[i]      = t.skipped_own;
+            self.option_ticks[i]     = env.last_option_ticks();
+            self.rews[i]             = rews[i];
+            self.dones[i]            = dones[i] != 0;
+        }
+        for (dst, &m) in self.masks.iter_mut().zip(masks.iter()) {
+            *dst = m != 0;
+        }
+    }
+
+    /// Reset every env with `reset[i] != 0` — in parallel — writing each one's fresh
+    /// obs and mask into its row of the caller-owned `obs` / `masks` buffers (other
+    /// rows untouched). Envs are independent (own RNG), so the result is identical to
+    /// resetting them one by one.
+    pub fn reset_flagged_into(&mut self, reset: &[u8], obs: &mut [f32], masks: &mut [u8]) {
+        let n = self.envs.len();
+        assert!(reset.len() == n && obs.len() == n * OBS_TOTAL && masks.len() == n * ACTION_SIZE,
+            "reset_flagged_into: buffer sizes do not match n_envs={n}");
+        self.envs
+            .par_iter_mut()
+            .zip(reset.par_iter())
+            .zip(obs.par_chunks_mut(OBS_TOTAL))
+            .zip(masks.par_chunks_mut(ACTION_SIZE))
+            .zip(self.masks.par_chunks_mut(ACTION_SIZE))
+            .for_each(|((((env, &flag), obs_slot), mask_slot), internal_mask)| {
+                if flag == 0 { return; }
+                env.reset();
+                obs_slot.copy_from_slice(&env.obs_buf);
+                let m = env.action_mask();
+                internal_mask.copy_from_slice(&m);
+                for (dst, &v) in mask_slot.iter_mut().zip(m.iter()) {
+                    *dst = v as u8;
+                }
+            });
+    }
+
     /// Per-env decision telemetry from the most recent `step_batch`:
     /// (chosen_gold_distance, is_cluster_action, own_region_had_gold, skipped_own_region).
     pub fn decision_telemetry(&self) -> (&[i32], &[bool], &[bool], &[bool]) {

@@ -274,7 +274,10 @@ impl SimCore {
         physics::auto_deposit(&mut self.agents, &self.grid);
         tick_spawns(&mut self.items, &self.agents, &self.grid, &self.spawn_budgets, &self.spawn_block, &mut self.rng);
 
-        self.gold_positions = gold_positions_of(&self.items);
+        self.gold_positions.clear();
+        self.gold_positions.extend(
+            self.items.iter().filter(|it| it.kind == ItemKind::Gold).map(|it| it.pos),
+        );
 
         let rew = reward::compute_components(
             &self.world_cfg.reward,
@@ -479,7 +482,9 @@ impl SimCore {
         let clusters = find_clusters(
             &self.gold_positions, self.grid.width as i32, self.grid.height as i32,
         );
-        let dist = nav::dist_field(&self.grid, self.agents[0].pos);
+        // Refill the previous field's allocation instead of allocating a new one.
+        let mut dist = std::mem::take(&mut self.obs_dist);
+        nav::dist_field_into(&self.grid, self.agents[0].pos, &mut dist);
         let time_remaining = 1.0 - (self.tick as f32 / self.match_ticks.max(1) as f32);
         build_obs_into(
             &mut self.obs_buf, &self.agents[0],

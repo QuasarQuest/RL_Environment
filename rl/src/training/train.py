@@ -245,6 +245,7 @@ def train(cfg: DictConfig) -> None:
             ("timesteps", f"{t_cfg.total_timesteps:,}"),
             ("n_envs", str(e_cfg.n_envs)),
             ("device", device),
+            ("amp / NHWC", f"{'✓' if t_cfg.amp else '✗'} / {'✓' if t_cfg.channels_last else '✗'}"),
             ("seed", str(e_cfg.seed)),
         ]),
         kv_table("ppo", [
@@ -318,6 +319,11 @@ def train(cfg: DictConfig) -> None:
     else:
         policy_kwargs = {
             **ATB_POLICY_KWARGS,
+            "features_extractor_kwargs": {
+                **ATB_POLICY_KWARGS["features_extractor_kwargs"],
+                "amp": t_cfg.amp,
+                "channels_last": t_cfg.channels_last,
+            },
             "net_arch": {"pi": list(p_cfg.net_arch_pi), "vf": list(p_cfg.net_arch_vf)},
         }
         model = algo_spec.constructor(

@@ -35,7 +35,7 @@ python:ruff:
     paths: [.cache/pip]
   script:
     - pip install "ruff>=0.15"
-    - ruff check rl/src rl/scripts
+    - ruff check rl/src rl/scripts rl/tests
 
 # Clippy (deny warnings) + tests for both crates. The viewer (Bevy) needs the
 # usual Linux system libs at build time.
@@ -91,3 +91,4 @@ python:typecheck-smoke:
   script:
     - ./checker.bash python
     - rl/.venv/bin/python rl/scripts/ci_smoke.py
+    - ./checker.bash equiv
