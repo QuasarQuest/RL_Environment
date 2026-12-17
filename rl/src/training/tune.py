@@ -12,22 +12,29 @@ Usage
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
+import numpy as np
 import optuna
+import torch
 import typer
 from optuna.pruners import MedianPruner
 from optuna.samplers import TPESampler
 from rich.console import Console
 from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.utils import get_device
 from stable_baselines3.common.vec_env import VecNormalize
 
+from env.batch_vec_env import BatchVecEnv
 from env.factory import build_vec_env
 from network.policy import ATB_POLICY_KWARGS
 from training.algos import get_algo
 from training.config import EnvConfig, PpoConfig, TuneConfig
+from training.evaluation import model_policy, run_episodes
 from training.schedules import linear_schedule
 from training.smdp import SmdpDiscountCallback, smdp_buffer_class
+
+torch.distributions.Distribution.set_default_validate_args(False)
 
 console = Console()
 app = typer.Typer()
@@ -58,9 +65,9 @@ def _sample_ppo(trial: optuna.Trial, cfg: TuneConfig) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 class _PruneCallback(BaseCallback):
-    """Report intermediate reward to Optuna and honour pruning signals."""
+    """Report intermediate game score to Optuna and honour pruning signals."""
 
-    def __init__(self, trial: optuna.Trial, report_every: int = 10_000) -> None:
+    def __init__(self, trial: optuna.Trial, report_every: int = 50_000) -> None:
         super().__init__(verbose=0)
         self.trial = trial
         self.report_every = report_every
@@ -68,13 +75,19 @@ class _PruneCallback(BaseCallback):
         self._recent: list[float] = []
 
     def _on_step(self) -> bool:
-        for info in self.locals.get("infos", []):
+        dones = self.locals.get("dones")
+        infos = self.locals.get("infos", ())
+        iter_infos = (
+            (infos[i] for i in np.flatnonzero(dones)) if dones is not None else infos
+        )
+        for info in iter_infos:
             if "episode" in info:
-                self._recent.append(float(info["episode"]["r"]))
+                # Track game score (the same objective evaluated at trial end).
+                self._recent.append(float(info.get("score", info["episode"]["r"])))
 
         if self.num_timesteps - self._last_report >= self.report_every and self._recent:
-            mean_r = sum(self._recent) / len(self._recent)
-            self.trial.report(mean_r, step=self.num_timesteps)
+            mean_s = sum(self._recent) / len(self._recent)
+            self.trial.report(mean_s, step=self.num_timesteps)
             self._recent.clear()
             self._last_report = self.num_timesteps
             if self.trial.should_prune():
@@ -86,21 +99,25 @@ class _PruneCallback(BaseCallback):
 # Objective
 # ---------------------------------------------------------------------------
 
-def _make_objective(tune_cfg: TuneConfig, env_cfg: EnvConfig, algo: str, device: str):
+def _make_objective(
+    tune_cfg: TuneConfig,
+    env_cfg: EnvConfig,
+    algo: str,
+    device: str,
+    eval_episodes: int = 64,
+    eval_seed: int = 1_000_000,
+):
     algo_spec = get_algo(algo)
+    dev = get_device(device)
+    if dev.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
 
     # Single source of truth for γ: the stage RON's reward.option_gamma — the same
     # value train.py asserts ppo.gamma against.
     import atb
     option_gamma = float(atb.PyBatchEnv(1, env_cfg.config_path).reward_weights()[4])
-
-    # maskable_ppo passes action masks into predict(), so it needs the maskable
-    # evaluator; every other algo uses the stock one. This matches how the env is
-    # masked at train time (see training/callbacks/eval.py).
-    if algo == "maskable_ppo":
-        from sb3_contrib.common.maskable.evaluation import evaluate_policy as _evaluate
-    else:
-        from stable_baselines3.common.evaluation import evaluate_policy as _evaluate
+    eval_env = BatchVecEnv(eval_episodes, env_cfg.config_path, seed=eval_seed)
 
     def objective(trial: optuna.Trial) -> float:
         params = _sample_ppo(trial, tune_cfg)
@@ -123,17 +140,18 @@ def _make_objective(tune_cfg: TuneConfig, env_cfg: EnvConfig, algo: str, device:
         )
 
         vec_env = build_vec_env(env_cfg, gamma=option_gamma)
-        eval_env = build_vec_env(env_cfg, eval_mode=True, gamma=option_gamma)
-
-        # Share normalisation stats so eval sees the same scale as training.
-        if isinstance(vec_env, VecNormalize) and isinstance(eval_env, VecNormalize):
-            eval_env.obs_rms = vec_env.obs_rms
-            eval_env.ret_rms = vec_env.ret_rms
+        rb_cls = smdp_buffer_class(algo)
+        rb_kwargs = (
+            {"obs_dtype": torch.bfloat16}
+            if (rb_cls is not None and dev.type == "cuda")
+            else None
+        )
 
         model = algo_spec.constructor(
             policy=algo_spec.policy,
             env=vec_env,
-            rollout_buffer_class=smdp_buffer_class(algo),
+            rollout_buffer_class=rb_cls,
+            rollout_buffer_kwargs=rb_kwargs,
             n_steps=ppo_cfg.n_steps,
             batch_size=ppo_cfg.batch_size,
             n_epochs=ppo_cfg.n_epochs,
@@ -157,9 +175,21 @@ def _make_objective(tune_cfg: TuneConfig, env_cfg: EnvConfig, algo: str, device:
             if tune_cfg.pruning:
                 callbacks.append(_PruneCallback(trial))
             model.learn(tune_cfg.n_timesteps, callback=callbacks)
-            mean_reward, _ = _evaluate(
-                cast(Any, model), eval_env, n_eval_episodes=10, deterministic=True
+
+            # Match BatchedEvalCallback: sampled play scored by game score on fixed maps.
+            obs_transform = (
+                vec_env.normalize_obs
+                if isinstance(vec_env, VecNormalize) and vec_env.norm_obs
+                else None
             )
+            res = run_episodes(
+                model_policy(model, deterministic=False, obs_transform=obs_transform),
+                env_cfg.config_path,
+                eval_episodes,
+                eval_seed,
+                env=eval_env,
+            )
+            mean_score = res.mean_score
         except optuna.TrialPruned:
             raise
         except Exception as exc:
@@ -167,11 +197,10 @@ def _make_objective(tune_cfg: TuneConfig, env_cfg: EnvConfig, algo: str, device:
             return float("-inf")
         finally:
             vec_env.close()
-            eval_env.close()
 
-        return float(cast(float, mean_reward))
+        return mean_score
 
-    return objective
+    return objective, eval_env
 
 
 # ---------------------------------------------------------------------------
@@ -183,9 +212,11 @@ def tune(
         stage: int = typer.Option(1, "--stage"),
         n_trials: int = typer.Option(50, "--n-trials"),
         n_timesteps: int = typer.Option(500_000, "--n-timesteps"),
-        n_envs: int = typer.Option(8, "--n-envs"),
+        n_envs: int = typer.Option(128, "--n-envs"),
+        eval_episodes: int = typer.Option(64, "--eval-episodes"),
+        eval_seed: int = typer.Option(1_000_000, "--eval-seed"),
         study_name: str = typer.Option("atb_ppo", "--study-name"),
-        device: str = typer.Option("cpu", "--device"),
+        device: str = typer.Option("auto", "--device"),
         pruning: bool = typer.Option(True, "--pruning/--no-pruning"),
         algo: str = typer.Option("maskable_ppo", "--algo"),
 ) -> None:
@@ -224,7 +255,13 @@ def tune(
         pruner=pruner,
         load_if_exists=True,
     )
-    study.optimize(_make_objective(tune_cfg, env_cfg, algo, device), n_trials=n_trials, n_jobs=1)
+    objective, eval_env = _make_objective(
+        tune_cfg, env_cfg, algo, device, eval_episodes=eval_episodes, eval_seed=eval_seed,
+    )
+    try:
+        study.optimize(objective, n_trials=n_trials, n_jobs=1)
+    finally:
+        eval_env.close()
 
     console.rule("[bold green]Best Trial")
     console.print(f"  value  : {study.best_value:.4f}")

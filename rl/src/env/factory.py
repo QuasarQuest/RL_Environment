@@ -15,11 +15,11 @@ from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import (
     DummyVecEnv,
     VecEnv,
-    VecNormalize,
 )
 
 from env.atb_env import AtbEnv
 from env.batch_vec_env import BatchVecEnv
+from env.vec_normalize import FastVecNormalize
 from training.config import EnvConfig
 
 
@@ -55,7 +55,7 @@ def build_vec_env(cfg: EnvConfig, *, eval_mode: bool = False,
         vec_env = BatchVecEnv(cfg.n_envs, cfg.config_path, stage=cfg.stage, seed=cfg.seed)
 
     if cfg.normalize_obs or cfg.normalize_reward:
-        vec_env = VecNormalize(
+        vec_env = FastVecNormalize(
             vec_env,
             norm_obs=cfg.normalize_obs,
             norm_reward=cfg.normalize_reward and not eval_mode,

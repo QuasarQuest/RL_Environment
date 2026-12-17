@@ -130,3 +130,22 @@ def get_algo(name: str) -> AlgoSpec:
         raise ValueError(
             f"Unknown algorithm '{name}'. Available: {available}"
         ) from exc
+
+
+def load_model(
+    path: str,
+    algo: str | None = None,
+    **kwargs: Any,
+) -> BaseAlgorithm:
+    """Load a saved SB3 / sb3-contrib checkpoint by algo name (or auto-detect)."""
+    if algo is not None:
+        return get_algo(algo).cls.load(path, **kwargs)
+    order = ["maskable_ppo", "ppo"] if _MASKABLE_AVAILABLE else ["ppo"]
+    last_err: Exception | None = None
+    for name in order:
+        try:
+            return ALGOS[name].cls.load(path, **kwargs)
+        except Exception as exc:
+            last_err = exc
+    assert last_err is not None
+    raise last_err

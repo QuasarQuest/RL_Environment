@@ -90,9 +90,11 @@ def build(stage: int, n_envs: int, ppo_name: str, seed: int, overrides: dict):
     vec_env = build_vec_env(e, gamma=p.gamma)
     algo = get_algo("maskable_ppo")
     torch.backends.cudnn.benchmark = True
+    torch.set_float32_matmul_precision("high")
     model = algo.constructor(
         policy=algo.policy, env=vec_env,
         rollout_buffer_class=smdp_buffer_class("maskable_ppo"),
+        rollout_buffer_kwargs={"obs_dtype": torch.bfloat16},
         learning_rate=linear_schedule(p.learning_rate, p.learning_rate_final),
         n_steps=p.n_steps, batch_size=p.batch_size, n_epochs=p.n_epochs,
         gamma=p.gamma, gae_lambda=p.gae_lambda,
@@ -156,7 +158,7 @@ class _TimedBatch:
         return getattr(self._inner, name)
 
 
-def run(args, breakdown: bool) -> tuple[float, int]:
+def run(args, breakdown: bool) -> tuple[float, float]:
     T.clear()
     N.clear()
     model, vec_env, p = build(args.stage, args.n_envs, args.ppo, args.seed, args.override)

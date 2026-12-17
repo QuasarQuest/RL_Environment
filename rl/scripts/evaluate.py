@@ -29,6 +29,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 import numpy as np
 import torch
 
+from env.batch_vec_env import BatchVecEnv
+from training.algos import load_model
 from training.config import resolve_config_path
 from training.evaluation import EvalResult, greedy_policy, model_policy, random_policy, run_episodes
 
@@ -51,11 +53,10 @@ def load_policy(arg: str, deterministic: bool, device: str):
         return arg, greedy_policy(reserve=reserve)
     if arg == "random":
         return "random", random_policy()
-    from sb3_contrib import MaskablePPO
     from stable_baselines3.common.vec_env import VecNormalize
 
     path = resolve_model(arg)
-    model = MaskablePPO.load(str(path), device=device)
+    model = load_model(str(path), device=device)
     transform = None
     candidates = (Path(str(path.with_suffix("")) + "_vecnorm.pkl"), Path(str(path.parent) + "_vecnorm.pkl"))
     for vn in candidates:
@@ -82,12 +83,20 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = args.world if args.world else resolve_config_path(args.stage)
-    greedy = run_episodes(greedy_policy(), cfg, args.episodes, args.seed)
-    results: list[tuple[str, EvalResult]] = []
-    for arg in args.policies:
-        label, policy = load_policy(arg, args.deterministic, args.device)
-        result = greedy if arg == "greedy" else run_episodes(policy, cfg, args.episodes, args.seed)
-        results.append((label, result))
+    eval_env = BatchVecEnv(args.episodes, cfg, seed=args.seed)
+    try:
+        greedy = run_episodes(greedy_policy(), cfg, args.episodes, args.seed, env=eval_env)
+        results: list[tuple[str, EvalResult]] = []
+        for arg in args.policies:
+            label, policy = load_policy(arg, args.deterministic, args.device)
+            result = (
+                greedy
+                if arg == "greedy"
+                else run_episodes(policy, cfg, args.episodes, args.seed, env=eval_env)
+            )
+            results.append((label, result))
+    finally:
+        eval_env.close()
 
     last_seed = args.seed + args.episodes - 1
     where_label = f"world {args.world}" if args.world else f"stage {args.stage}"

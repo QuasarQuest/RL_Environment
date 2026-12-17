@@ -34,6 +34,8 @@ class PolicyTelemetryCallback(BaseCallback):
 
     def __init__(self, verbose: int = 0) -> None:
         super().__init__(verbose)
+        self._env: BatchVecEnv | None = None
+        self._env_resolved = False
         self._reset_accum()
 
     def _reset_accum(self) -> None:
@@ -57,8 +59,15 @@ class PolicyTelemetryCallback(BaseCallback):
             return cast("BatchVecEnv", env)
         return None
 
+    def _on_training_start(self) -> None:
+        self._env = self._find_telemetry_env()
+        self._env_resolved = True
+
     def _on_step(self) -> bool:
-        env = self._find_telemetry_env()
+        if not self._env_resolved:
+            self._env = self._find_telemetry_env()
+            self._env_resolved = True
+        env = self._env
         if env is None:
             return True
 
@@ -78,9 +87,12 @@ class PolicyTelemetryCallback(BaseCallback):
         self._own_gold_n += int(own_gold.sum())
         self._dec_n += int(dist.shape[0])
 
-        # Mean option length (sim ticks per decision) — same batched env.
-        if hasattr(env, "option_ticks"):
+        # Reuse option lengths already queried by SmdpMaskablePPO when available
+        # to avoid a second Rust FFI call per step.
+        ot = self.locals.get("ticks")
+        if ot is None and hasattr(env, "option_ticks"):
             ot = env.option_ticks()
+        if ot is not None:
             self._optlen_sum += float(ot.sum())
             self._optlen_n += int(ot.size)
         return True

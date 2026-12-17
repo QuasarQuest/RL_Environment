@@ -23,4 +23,6 @@ train:
   run_name:        fast
 
 env:
-  max_episode_steps: 1000
+  # BatchVecEnv (n_envs > 1) ends episodes at the .ron match_duration_ticks;
+  # max_episode_steps is only supported for single-env DummyVecEnv runs.
+  max_episode_steps: null

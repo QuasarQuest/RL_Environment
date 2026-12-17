@@ -56,16 +56,19 @@ import typer
 
 from env.atb_env import DEFAULT_CONFIG
 from env.batch_vec_env import BatchVecEnv
-from network.extractor import ACTION_SIZE, CLUSTER_FEATURES, CLUSTER_K
+from network.extractor import (
+    ACTION_NAMES,
+    ACTION_SIZE,
+    CLUSTER_COUNT_NORM,
+    CLUSTER_FEATURES,
+    CLUSTER_K,
+    REGION_COLS,
+    REGION_ROWS,
+)
+from training.algos import load_model
 
 log = logging.getLogger(__name__)
 app = typer.Typer(add_completion=False)
-
-# Action names — must match sim/src/rl/action.rs (CLUSTER_K nav slots + 4 specials).
-ACTION_NAMES: list[str] = (
-    [f"NavCluster{k}" for k in range(CLUSTER_K)]
-    + ["NavBase", "NavSpeed", "NavMultiplier", "Wait"]
-)
 
 # Per-tick trace column order — must match SimCore::trace_flat / TickRecord.
 TICK_FIELDS: list[str] = [
@@ -241,12 +244,7 @@ def record(
     log.info("out     : %s", out_path)
 
     # ── Load policy (custom AtbCnnExtractor resolves via rl/src on path) ─────────
-    if algo == "maskable_ppo":
-        from sb3_contrib import MaskablePPO
-        model_obj = MaskablePPO.load(str(model_path), device="cpu")
-    else:
-        from stable_baselines3 import PPO
-        model_obj = PPO.load(str(model_path), device="cpu")
+    model_obj = load_model(str(model_path), algo=algo, device="cpu")
 
     # ── Single raw env + optional obs normalisation stats ────────────────────────
     raw = BatchVecEnv(1, str(config))
@@ -431,8 +429,9 @@ def summary(
 #
 # matplotlib is imported lazily inside `view` so `record`/`summary` never pay for it.
 
-_REGION_COLS = _REGION_ROWS = 3            # matches engine/clusters.rs (3×3 grid)
-_CLUSTER_COUNT_NORM = 25.0                 # matches sim/src/engine/obs.rs
+_REGION_COLS = REGION_COLS
+_REGION_ROWS = REGION_ROWS
+_CLUSTER_COUNT_NORM = CLUSTER_COUNT_NORM
 
 
 class _Trace:

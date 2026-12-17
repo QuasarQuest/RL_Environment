@@ -23,7 +23,6 @@ from typing import Any, cast
 import numpy as np
 import torch
 import typer
-from stable_baselines3 import PPO
 
 log = logging.getLogger(__name__)
 
@@ -158,16 +157,9 @@ def export_onnx(
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     log.info("Loading %s  (algo=%s)", model_path, algo)
 
-    if algo == "maskable_ppo":
-        try:
-            from sb3_contrib import MaskablePPO
-            policy = MaskablePPO.load(str(model_path)).policy
-        except ImportError:
-            log.warning("sb3-contrib not installed — falling back to PPO loader")
-            policy = PPO.load(str(model_path)).policy
-    else:
-        policy = PPO.load(str(model_path)).policy
+    from training.algos import load_model
 
+    policy = load_model(str(model_path), algo=algo, device="cpu").policy
     export_to_onnx(policy, out_path, opset, tolerance, vecnorm_path=vecnorm_path)
 
 

@@ -1,7 +1,6 @@
 """Periodic and rolling-best model checkpointing."""
 from __future__ import annotations
 
-import copy
 from collections import deque
 from pathlib import Path
 
@@ -54,6 +53,10 @@ class CheckpointCallback(BaseCallback):
         self._last_save_step: int = 0
         self.ckpt_dir.mkdir(parents=True, exist_ok=True)
 
+    def _on_training_start(self) -> None:
+        # On resume, schedule checkpoints relative to where this learn() call starts.
+        self._last_save_step = self.num_timesteps
+
     def _on_step(self) -> bool:
         if self.num_timesteps - self._last_save_step >= self.save_freq:
             tag = f"step_{self.num_timesteps}"
@@ -62,7 +65,14 @@ class CheckpointCallback(BaseCallback):
                 self._try_export_onnx(tag)
             self._last_save_step = self.num_timesteps
 
-        for info in self.locals.get("infos", []):
+        dones = self.locals.get("dones")
+        infos = self.locals.get("infos", ())
+        if dones is None:
+            iter_infos = infos
+        else:
+            done_idx = np.flatnonzero(dones)
+            iter_infos = (infos[i] for i in done_idx) if done_idx.size else ()
+        for info in iter_infos:
             if "episode" in info:
                 self._recent_rewards.append(float(info["episode"]["r"]))
 
@@ -98,6 +108,9 @@ class CheckpointCallback(BaseCallback):
         vn_path = self.ckpt_dir / f"{tag}_vecnorm.pkl"
         bake_vn = vn_path if (self.vec_normalize is not None and vn_path.exists()) else None
         try:
-            export_to_onnx(copy.deepcopy(self.model.policy), onnx_path, vecnorm_path=bake_vn)
+            # Load the freshly saved zip on CPU rather than deepcopying self.model.policy
+            # (which also clones the live GPU Adam optimizer buffers).
+            cpu_policy = type(self.model).load(str(self.ckpt_dir / tag), device="cpu").policy
+            export_to_onnx(cpu_policy, onnx_path, vecnorm_path=bake_vn)
         except Exception as exc:
             print(f"  [ONNX export skipped: {exc}]")

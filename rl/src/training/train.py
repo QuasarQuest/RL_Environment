@@ -222,10 +222,10 @@ def train(cfg: DictConfig) -> None:
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     run_tag = run_dir.name
     _dev = get_device(t_cfg.device)
-    if _dev.type == "cuda" and _dev.index is None:
-        import torch
-        device = f"cuda:{torch.cuda.current_device()}"
+    if _dev.type == "cuda":
+        device = f"cuda:{torch.cuda.current_device()}" if _dev.index is None else str(_dev)
         torch.backends.cudnn.benchmark = True
+        torch.set_float32_matmul_precision("high")
     else:
         device = str(_dev)
 
@@ -278,6 +278,10 @@ def train(cfg: DictConfig) -> None:
             device=t_cfg.device,
             tensorboard_log=str(run_dir / "tensorboard"),
         )
+        # Validate the actually loaded checkpoint's gamma against the new stage's RON
+        # (load() restores the checkpoint's gamma, not the YAML's ppo.gamma).
+        if hasattr(model, "gamma"):
+            _assert_gamma_consistency(vec_env, float(model.gamma))  # type: ignore[attr-defined]
         # load() restores the checkpoint's hyperparameters/schedules — the yaml
         # values in the table above do NOT apply. Report what actually runs.
         hp = {k: getattr(model, k, None)
@@ -307,11 +311,18 @@ def train(cfg: DictConfig) -> None:
             },
             "net_arch": {"pi": list(p_cfg.net_arch_pi), "vf": list(p_cfg.net_arch_vf)},
         }
+        rb_cls = smdp_buffer_class(t_cfg.algo)
+        rb_kwargs = (
+            {"obs_dtype": torch.bfloat16}
+            if (rb_cls is not None and t_cfg.amp and _dev.type == "cuda")
+            else None
+        )
         model = algo_spec.constructor(
             policy=algo_spec.policy,
             env=vec_env,
             # Semi-MDP γ^k cross-option discounting (None → plain γ for unsupported algos).
-            rollout_buffer_class=smdp_buffer_class(t_cfg.algo),
+            rollout_buffer_class=rb_cls,
+            rollout_buffer_kwargs=rb_kwargs,
             learning_rate=lr_schedule,
             n_steps=p_cfg.n_steps,
             batch_size=p_cfg.batch_size,

@@ -31,8 +31,11 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch as th
+import torch.nn.functional as F
 from stable_baselines3.common.buffers import RolloutBuffer
 from stable_baselines3.common.callbacks import BaseCallback
+from stable_baselines3.common.utils import explained_variance
+from stable_baselines3.common.utils import obs_as_tensor as _sb3_obs_as_tensor
 
 if TYPE_CHECKING:
     from env.batch_vec_env import BatchVecEnv
@@ -40,10 +43,33 @@ if TYPE_CHECKING:
 from gymnasium import spaces
 from sb3_contrib import MaskablePPO
 from sb3_contrib.common.maskable.buffers import MaskableRolloutBuffer
-from sb3_contrib.common.maskable.utils import get_action_masks, is_masking_supported
-from stable_baselines3.common.utils import obs_as_tensor
+from sb3_contrib.common.maskable.utils import get_action_masks as _sb3_get_action_masks
+from sb3_contrib.common.maskable.utils import is_masking_supported
 
 from training.gpu_buffer import GpuMaskableSampleMixin, GpuPpoSampleMixin
+
+
+def obs_as_tensor(obs: Any, device: th.device) -> th.Tensor:
+    """Move observations to ``device``, using async DMA when pinned host buffers are passed."""
+    if isinstance(obs, np.ndarray):
+        return th.from_numpy(obs).to(device, non_blocking=device.type == "cuda")
+    if isinstance(obs, th.Tensor):
+        return obs.to(device, non_blocking=device.type == "cuda")
+    return cast(th.Tensor, _sb3_obs_as_tensor(obs, device))
+
+
+def get_action_masks(env: Any) -> np.ndarray:
+    """Fast path for BatchVecEnv: copy contiguous (n_envs, A) masks without list+stack."""
+    cur = env
+    for _ in range(8):
+        if cur is None:
+            break
+        if hasattr(cur, "_action_masks_all"):
+            # Copy (~1.6 KB at 128 envs) because env.step() overwrites BatchVecEnv._masks
+            # in place before rollout_buffer.add() stores this step's masks.
+            return cur._action_masks_all().copy()
+        cur = getattr(cur, "venv", None)
+    return _sb3_get_action_masks(env)
 
 # At runtime the mixin is combined with a concrete RolloutBuffer subclass (see
 # SmdpRolloutBuffer / SmdpMaskableRolloutBuffer), inheriting gamma, gae_lambda,
@@ -126,6 +152,11 @@ class SmdpDiscountCallback(BaseCallback):
     here makes the net bootstrap ``γ^k · V(terminal_obs)``, matching the γ^k GAE.
     """
 
+    def __init__(self, verbose: int = 0) -> None:
+        super().__init__(verbose)
+        self._env: BatchVecEnv | None = None
+        self._env_resolved = False
+
     def _find_env(self) -> BatchVecEnv | None:
         env = self.training_env
         seen = 0
@@ -136,13 +167,20 @@ class SmdpDiscountCallback(BaseCallback):
             return cast("BatchVecEnv", env)
         return None
 
+    def _on_training_start(self) -> None:
+        self._env = self._find_env()
+        self._env_resolved = True
+
     def _on_step(self) -> bool:
         if isinstance(self.model, SmdpMaskablePPO):
             return True  # it records option lengths and bootstraps γ^k itself
         buf: Any = getattr(self.model, "rollout_buffer", None)
         if buf is None or not hasattr(buf, "option_ticks"):
             return True
-        env = self._find_env()
+        if not self._env_resolved:
+            self._env = self._find_env()
+            self._env_resolved = True
+        env = self._env
         if env is None:
             return True
         ticks = env.option_ticks()
@@ -185,23 +223,170 @@ def _find_option_env(env: Any) -> BatchVecEnv | None:
 
 
 class SmdpMaskablePPO(MaskablePPO):
-    """MaskablePPO with an SMDP-aware, lower-overhead rollout loop. train() is stock.
+    """MaskablePPO with an SMDP-aware rollout loop and low-sync PPO updates.
 
     Behaviourally equivalent to MaskablePPO + SmdpMaskableRolloutBuffer +
-    SmdpDiscountCallback (verified by rl/tests/test_smdp_ppo.py), with three changes
-    to how the rollout is collected:
+    SmdpDiscountCallback (verified by rl/tests/test_smdp_ppo.py), with:
 
-    - Timeout bootstraps are batched and fused. Stock SB3 runs one value forward pass
-      per truncated env per step, and SmdpDiscountCallback ran a second one to correct
-      γ¹ → γ^k (~19% of wall time at 128 envs). Here the terminal observations of a
-      step ride along in the NEXT step's policy forward pass (the parameters do not
-      change during a rollout, so V(terminal_obs) is the same value), and
-      γ^k · V(terminal_obs) is added to the stored reward before GAE runs.
-    - Option lengths are written into the buffer here, so SmdpDiscountCallback
-      becomes a no-op for this class.
-    - The rollout buffer receives the policy's device-side observation tensor, so
-      observations never travel back to host memory (see training.gpu_buffer).
+    - Batched, fused timeout bootstraps (γ^k · V(terminal_obs) piggybacked onto the
+      next step's policy forward pass).
+    - Direct option-length recording and device-resident rollout observations
+      (async pinned H2D + optional bfloat16 buffer storage).
+    - Low-sync PPO train() loop: fused Adam on CUDA, zero_grad(set_to_none=True),
+      and device-side metric accumulation (no per-minibatch .item() stalls).
+    - Per-learn-budget progress tracking so curriculum resumes start schedules at 1.0.
     """
+
+    def _setup_model(self) -> None:
+        # Enable fused Adam on CUDA (single multi-tensor kernel per step), and strip
+        # it when loading a CUDA-saved checkpoint onto CPU (export / trace / CPU eval).
+        pk = dict(self.policy_kwargs)
+        opt_cls = pk.get("optimizer_class", th.optim.Adam)
+        opt_kw = dict(pk.get("optimizer_kwargs") or {})
+        if self.device.type == "cuda":
+            if opt_cls in (th.optim.Adam, th.optim.AdamW) and "fused" not in opt_kw:
+                opt_kw["fused"] = True
+        else:
+            opt_kw.pop("fused", None)
+        if opt_kw:
+            pk["optimizer_kwargs"] = opt_kw
+        else:
+            pk.pop("optimizer_kwargs", None)
+        self.policy_kwargs = pk
+        super()._setup_model()
+
+    def _update_current_progress_remaining(self, num_timesteps: int, total_timesteps: int) -> None:
+        # Decay 1 → 0 over THIS learn() call's budget even when reset_num_timesteps=False
+        # (curriculum stage hot-starts / resumes). Identical to stock when start == 0.
+        start = getattr(self, "_num_timesteps_at_start", 0)
+        budget = total_timesteps - start
+        if budget > 0:
+            self._current_progress_remaining = max(
+                0.0, min(1.0, 1.0 - float(num_timesteps - start) / float(budget))
+            )
+        else:
+            super()._update_current_progress_remaining(num_timesteps, total_timesteps)
+
+    def train(self) -> None:
+        """PPO update without per-minibatch host-sync stalls; fused Adam + set_to_none."""
+        self.policy.set_training_mode(True)
+        self._update_learning_rate(self.policy.optimizer)
+        clip_range = self.clip_range(self._current_progress_remaining)  # type: ignore[operator]
+        clip_range_vf = (
+            self.clip_range_vf(self._current_progress_remaining)  # type: ignore[operator]
+            if self.clip_range_vf is not None else None
+        )
+
+        # Accumulate metrics on-device and sync once at the end of train().
+        zero = th.zeros((), dtype=th.float32, device=self.device)
+        pg_sum = zero.clone()
+        vf_sum = zero.clone()
+        ent_sum = zero.clone()
+        cf_sum = zero.clone()
+        kl_sum = zero.clone()
+        n_mb = 0
+        last_loss: th.Tensor | None = None
+        continue_training = True
+        discrete_actions = isinstance(self.action_space, spaces.Discrete)
+
+        for _epoch in range(self.n_epochs):
+            epoch_kl_sum = zero.clone()
+            epoch_mb = 0
+            for rollout_data in self.rollout_buffer.get(self.batch_size):
+                actions = rollout_data.actions
+                if discrete_actions:
+                    actions = actions.long().flatten()
+
+                values, log_prob, entropy = self.policy.evaluate_actions(
+                    rollout_data.observations,
+                    actions,
+                    action_masks=rollout_data.action_masks,
+                )
+                values = values.flatten()
+
+                advantages = rollout_data.advantages
+                if self.normalize_advantage and advantages.numel() > 1:
+                    advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+                log_ratio = log_prob - rollout_data.old_log_prob
+                ratio = th.exp(log_ratio)
+
+                policy_loss_1 = advantages * ratio
+                policy_loss_2 = advantages * th.clamp(ratio, 1.0 - clip_range, 1.0 + clip_range)
+                policy_loss = -th.min(policy_loss_1, policy_loss_2).mean()
+
+                if clip_range_vf is None:
+                    values_pred = values
+                else:
+                    values_pred = rollout_data.old_values + th.clamp(
+                        values - rollout_data.old_values, -clip_range_vf, clip_range_vf
+                    )
+                value_loss = F.mse_loss(rollout_data.returns, values_pred)
+
+                entropy_loss = -th.mean(-log_prob) if entropy is None else -th.mean(entropy)
+
+                loss = policy_loss + self.ent_coef * entropy_loss + self.vf_coef * value_loss
+
+                with th.no_grad():
+                    approx_kl_t = th.mean((ratio - 1.0) - log_ratio)
+                    clip_frac_t = th.mean((th.abs(ratio - 1.0) > clip_range).float())
+
+                pg_sum = pg_sum + policy_loss.detach()
+                vf_sum = vf_sum + value_loss.detach()
+                ent_sum = ent_sum + entropy_loss.detach()
+                cf_sum = cf_sum + clip_frac_t
+                epoch_kl_sum = epoch_kl_sum + approx_kl_t
+                epoch_mb += 1
+                n_mb += 1
+                last_loss = loss.detach()
+
+                if self.target_kl is not None:
+                    approx_kl_val = float(approx_kl_t.item())
+                    if approx_kl_val > 1.5 * self.target_kl:
+                        continue_training = False
+                        if self.verbose >= 1:
+                            print(
+                                f"Early stopping at epoch {_epoch} due to "
+                                f"reaching max kl: {approx_kl_val:.2f}"
+                            )
+                        break
+
+                self.policy.optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                th.nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
+                self.policy.optimizer.step()
+
+            kl_sum = epoch_kl_sum
+            self._n_updates += 1
+            if not continue_training:
+                break
+
+        explained_var = explained_variance(
+            self.rollout_buffer.values.flatten(), self.rollout_buffer.returns.flatten()
+        )
+        inv_n = 1.0 / max(n_mb, 1)
+        inv_epoch = 1.0 / max(epoch_mb, 1)
+        # Single host sync for all scalar logs.
+        stats = th.stack([
+            ent_sum * inv_n,
+            pg_sum * inv_n,
+            vf_sum * inv_n,
+            kl_sum * inv_epoch,
+            cf_sum * inv_n,
+            last_loss if last_loss is not None else zero,
+        ]).cpu().tolist()
+
+        self.logger.record("train/entropy_loss", stats[0])
+        self.logger.record("train/policy_gradient_loss", stats[1])
+        self.logger.record("train/value_loss", stats[2])
+        self.logger.record("train/approx_kl", stats[3])
+        self.logger.record("train/clip_fraction", stats[4])
+        self.logger.record("train/loss", stats[5])
+        self.logger.record("train/explained_variance", explained_var)
+        self.logger.record("train/n_updates", self._n_updates, exclude="tensorboard")
+        self.logger.record("train/clip_range", clip_range)
+        if clip_range_vf is not None:
+            self.logger.record("train/clip_range_vf", clip_range_vf)
 
     def collect_rollouts(  # type: ignore[override]
         self,
@@ -230,6 +415,8 @@ class SmdpMaskablePPO(MaskablePPO):
 
         # Bootstrap owed from the previous step: (buffer row, env indices, γ^k, terminal obs).
         pending: tuple[int, np.ndarray, np.ndarray, np.ndarray] | None = None
+        new_obs: Any = self._last_obs
+        dones: np.ndarray = cast(np.ndarray, self._last_episode_starts)
 
         while n_steps < n_rollout_steps:
             with th.no_grad():

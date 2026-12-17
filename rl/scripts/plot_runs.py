@@ -26,10 +26,15 @@ Usage
 from __future__ import annotations
 
 import argparse
+import os
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
+
+# Read-only, but disable HDF5's advisory lock so a manual plot run never blocks
+# a live trainer's concurrent append. Must precede the h5py import.
+os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
 
 import h5py
 import matplotlib.pyplot as plt

@@ -75,7 +75,7 @@ def compare_infos(a: list[dict], b: list[dict]) -> None:
                 assert x[k] == y[k], (k, x[k], y[k])
 
 
-def main() -> None:
+def test_batch_vec_env_equivalence() -> None:
     for stage in (1, 3):
         env = BatchVecEnv(N_ENVS, resolve_config_path(stage), stage=stage, seed=SEED)
         ref = ReferenceEnv(stage)
@@ -100,6 +100,21 @@ def main() -> None:
             episodes += int(dones.sum())
         assert episodes > 0, "no episode ended — resets untested"
         print(f"stage {stage}: {N_STEPS} steps, {episodes} episode ends — identical")
+
+
+def test_batch_vec_env_reseed_replays_maps() -> None:
+    env = BatchVecEnv(8, resolve_config_path(1), stage=1, seed=42)
+    obs1 = env.reset().copy()
+    env.seed(42, force=True)
+    obs2 = env.reset().copy()
+    assert np.array_equal(obs1, obs2), "force-reseeding with same seed should replay identical maps"
+    env.close()
+
+
+def main() -> None:
+    test_batch_vec_env_equivalence()
+    test_batch_vec_env_reseed_replays_maps()
+    print("reseed replay OK")
 
 
 if __name__ == "__main__":

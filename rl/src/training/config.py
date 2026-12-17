@@ -13,6 +13,7 @@ Adding a new algorithm
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from hydra.core.config_store import ConfigStore
 from omegaconf import MISSING
@@ -71,7 +72,12 @@ class EnvConfig:
     @property
     def config_path(self) -> str:
         if self.world_config is not None:
-            return self.world_config
+            p = Path(self.world_config).expanduser()
+            if not p.is_absolute() and not p.exists():
+                candidate = PROJECT_ROOT / p
+                if candidate.exists():
+                    return str(candidate)
+            return str(p)
         return resolve_config_path(self.stage)
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import numpy as np
 from stable_baselines3.common.callbacks import BaseCallback
 
 from monitoring.stats_writer import HDF5StatsWriter
@@ -25,7 +26,14 @@ class EpisodeStatsCallback(BaseCallback):
         self._start_steps = self.num_timesteps
 
     def _on_step(self) -> bool:
-        for info in self.locals.get("infos", []):
+        dones = self.locals.get("dones")
+        infos = self.locals.get("infos", ())
+        if dones is None:
+            iter_infos = infos
+        else:
+            done_idx = np.flatnonzero(dones)
+            iter_infos = (infos[i] for i in done_idx) if done_idx.size else ()
+        for info in iter_infos:
             if "episode" not in info:
                 continue
             ep = info["episode"]
@@ -45,9 +53,11 @@ class EpisodeStatsCallback(BaseCallback):
             self.logger.record("game/collapsed_regions", row["collapsed_regions"])
             self.logger.record("game/gold_stock", row["gold_stock"])
 
+        return True
+
+    def _on_rollout_end(self) -> None:
         elapsed = max(time.time() - self._start_time, 1.0)
         self.logger.record("perf/steps_per_sec", (self.num_timesteps - self._start_steps) / elapsed)
-        return True
 
     def _on_training_end(self) -> None:
         self._writer.close()

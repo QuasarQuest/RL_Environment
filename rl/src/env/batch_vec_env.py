@@ -311,9 +311,10 @@ class BatchVecEnv(VecEnv):
         (n_envs,). Drives the SMDP γ^k cross-option discount (see SmdpRolloutBuffer)."""
         return np.asarray(self._batch.option_ticks(), dtype=np.float32)
 
-    def seed(self, seed: int | None = None) -> list[int | None]:
-        if seed is not None and seed != self._seed:
-            # The Rust batch takes its seed at construction — rebuild to reseed.
+    def seed(self, seed: int | None = None, *, force: bool = False) -> list[int | None]:
+        if seed is not None and (force or seed != self._seed):
+            # The Rust batch takes its seed at construction — rebuild to reseed
+            # while reusing all preallocated host / pinned buffers.
             import atb
             self._batch = atb.PyBatchEnv(self.num_envs, self._config_path, seed)
             self._seed = seed
@@ -322,7 +323,7 @@ class BatchVecEnv(VecEnv):
             return [None] * self.num_envs
         return [self._seed + i for i in range(self.num_envs)]
 
-    def render(self, mode: str = "human") -> None:
+    def render(self, mode: str | None = "human") -> None:
         return None
 
     def _get_target_indices(self, indices) -> list[int]:

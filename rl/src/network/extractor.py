@@ -81,13 +81,20 @@ MM_W = 17
 MM_DIM = MM_CHANNELS * MM_H * MM_W  # 1156
 
 CLUSTER_K = 9  # fixed 3×3 spatial region grid (see sim/src/engine/clusters.rs)
+REGION_COLS = 3
+REGION_ROWS = 3
+CLUSTER_COUNT_NORM = 25.0  # matches sim/src/engine/obs.rs
 CLUSTER_FEATURES = CLUSTER_K * 4  # 36 — 9 regions × [dx, dy, pathdist, count]
 
 OBS_TOTAL = OBS_CROP_DIM + MM_DIM + CLUSTER_FEATURES  # 8692
 
-# Action space size. Must match ACTION_SIZE in src/rl/action.rs (CLUSTER_K region-nav
+# Action space size and names. Must match sim/src/rl/action.rs (CLUSTER_K region-nav
 # slots + NavigateToBase + NavigateToSpeed + NavigateToMultiplier + Wait).
 ACTION_SIZE = CLUSTER_K + 4  # 13
+ACTION_NAMES: list[str] = (
+    [f"NavCluster{k}" for k in range(CLUSTER_K)]
+    + ["NavBase", "NavSpeed", "NavMultiplier", "Wait"]
+)
 
 
 # ── CNN + minimap + cluster extractor (slim v2) ───────────────────────────────

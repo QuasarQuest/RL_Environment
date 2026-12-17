@@ -41,6 +41,7 @@ class _GpuSampleMixin(_BufBase):
     _tensor_fields: tuple[str, ...]
     _gpu_fields: dict[str, th.Tensor]
     _obs_dev: th.Tensor | None = None
+    _obs_dtype: th.dtype = th.float32
 
     #: Fields stored as (buffer_size, n_envs) — i.e. one scalar per sample.
     #: swap_and_flatten() pads 2D input to a trailing size-1 dim (see its
@@ -49,15 +50,21 @@ class _GpuSampleMixin(_BufBase):
     #: minibatch; we do it once, on the full array, right after flattening.
     _scalar_fields = ("values", "log_probs", "advantages", "returns")
 
+    def __init__(self, *args, obs_dtype: th.dtype = th.float32, **kwargs) -> None:
+        self._obs_dtype = obs_dtype
+        super().__init__(*args, **kwargs)
+
     def reset(self) -> None:
         super().reset()
         # The stock reset np.zeros'd a full-size host observation array; np.zeros maps
         # pages lazily, so dropping it untouched costs nothing. add() writes a
         # zero-width placeholder row instead, keeping the stock bookkeeping intact.
         self.observations = np.empty((self.buffer_size, self.n_envs, 0), dtype=np.float32)
-        if self._obs_dev is None:
+        if self._obs_dev is None or self._obs_dev.dtype != self._obs_dtype:
             self._obs_dev = th.empty(
-                (self.buffer_size, self.n_envs, *self.obs_shape), dtype=th.float32, device=self.device,
+                (self.buffer_size, self.n_envs, *self.obs_shape),
+                dtype=self._obs_dtype,
+                device=self.device,
             )
 
     def add(self, obs, *args, **kwargs) -> None:

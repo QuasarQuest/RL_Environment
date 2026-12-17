@@ -43,9 +43,26 @@ class EvalResult:
         return float(lo), float(hi)
 
 
-def run_episodes(act: ActionFn, config_path: str, n_episodes: int, seed: int) -> EvalResult:
-    """Play exactly one episode per env and collect score / return / length."""
-    env = BatchVecEnv(n_episodes, config_path, seed=seed)
+def run_episodes(
+    act: ActionFn,
+    config_path: str,
+    n_episodes: int,
+    seed: int,
+    env: BatchVecEnv | None = None,
+) -> EvalResult:
+    """Play exactly one episode per env and collect score / return / length.
+
+    Pass a pre-created ``BatchVecEnv`` (with ``num_envs == n_episodes``) to reuse
+    its pinned host buffers across repeated evaluations; it will be reseeded in
+    place and left open for the caller.
+    """
+    owns_env = env is None
+    if env is None:
+        env = BatchVecEnv(n_episodes, config_path, seed=seed)
+    else:
+        if env.num_envs != n_episodes:
+            raise ValueError(f"eval env has {env.num_envs} envs, expected {n_episodes}")
+        env.seed(seed, force=True)
     obs = env.reset()
     finished = np.zeros(n_episodes, dtype=bool)
     scores = np.zeros(n_episodes, dtype=np.float64)
@@ -65,7 +82,8 @@ def run_episodes(act: ActionFn, config_path: str, n_episodes: int, seed: int) ->
             collapsed[i] = infos[i]["collapsed_regions"]
             stock[i] = infos[i]["gold_stock"]
             finished[i] = True
-    env.close()
+    if owns_env:
+        env.close()
     return EvalResult(scores=scores, rewards=rewards, lengths=lengths, collapsed=collapsed, stock=stock)
 
 

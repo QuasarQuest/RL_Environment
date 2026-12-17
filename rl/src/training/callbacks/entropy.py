@@ -24,10 +24,17 @@ class EntropyCoefScheduleCallback(BaseCallback):
         self._schedule = schedule
 
     def _on_rollout_start(self) -> None:
-        # SB3's own progress clock: 1 → 0 over THIS learn() call's budget. A
-        # hand-rolled num_timesteps/total collapses on resume (cumulative counter
-        # over a per-stage budget) and desyncs from the lr/clip schedules.
-        progress_remaining = self.model._current_progress_remaining
+        # Progress remaining (1 → 0) over THIS learn() call's budget. SB3's stock
+        # _current_progress_remaining computes 1 - num_timesteps / total_timesteps
+        # without subtracting _num_timesteps_at_start, so resumed stages start
+        # mid-decay instead of at 1.0.
+        start = getattr(self.model, "_num_timesteps_at_start", 0)
+        total = getattr(self.model, "_total_timesteps", 0)
+        budget = total - start
+        if budget > 0:
+            progress_remaining = max(0.0, min(1.0, 1.0 - float(self.num_timesteps - start) / float(budget)))
+        else:
+            progress_remaining = self.model._current_progress_remaining
         new_val = float(self._schedule(progress_remaining))
         # setattr: ent_coef lives on the PPO subclasses, not BaseAlgorithm.
         setattr(self.model, "ent_coef", new_val)  # noqa: B010

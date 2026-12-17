@@ -22,13 +22,13 @@ curriculum stage and the viewer start from.
 """
 from __future__ import annotations
 
-import copy
 from pathlib import Path
 
 import numpy as np
 from stable_baselines3.common.callbacks import BaseCallback
 from stable_baselines3.common.vec_env import VecNormalize
 
+from env.batch_vec_env import BatchVecEnv
 from training.evaluation import EvalResult, greedy_policy, model_policy, run_episodes
 
 SELECT_MODES = ("sampled", "deterministic")
@@ -68,6 +68,7 @@ class BatchedEvalCallback(BaseCallback):
         self._last_eval = 0
         self.best_score = -np.inf
         self._greedy: EvalResult | None = None
+        self._eval_env: BatchVecEnv | None = None
         self._history: dict[str, list] = {
             "timesteps": [], "results": [], "ep_lengths": [],
             "scores_sampled": [], "scores_deterministic": [],
@@ -90,20 +91,32 @@ class BatchedEvalCallback(BaseCallback):
             self.evaluate()
             # No further training iteration will flush these records — write them now.
             self.logger.dump(self.num_timesteps)
+        if self._eval_env is not None:
+            self._eval_env.close()
+            self._eval_env = None
+
+    def _get_eval_env(self) -> BatchVecEnv:
+        if self._eval_env is None:
+            self._eval_env = BatchVecEnv(self.n_episodes, self.config_path, seed=self.seed)
+        return self._eval_env
 
     def evaluate(self) -> None:
         obs_transform = None
         if self._vec_normalize is not None and self._vec_normalize.norm_obs:
             obs_transform = self._vec_normalize.normalize_obs
 
+        eval_env = self._get_eval_env()
+
         def play(deterministic: bool) -> EvalResult:
             policy = model_policy(self.model, deterministic=deterministic, obs_transform=obs_transform)
-            return run_episodes(policy, self.config_path, self.n_episodes, self.seed)
+            return run_episodes(policy, self.config_path, self.n_episodes, self.seed, env=eval_env)
 
         sampled = play(deterministic=False)
         deterministic = play(deterministic=True)
         if self._greedy is None:  # policy-independent: once per run
-            self._greedy = run_episodes(greedy_policy(), self.config_path, self.n_episodes, self.seed)
+            self._greedy = run_episodes(
+                greedy_policy(), self.config_path, self.n_episodes, self.seed, env=eval_env,
+            )
 
         lo, hi = sampled.score_ci95()
         self.logger.record("eval/score_sampled", sampled.mean_score)
@@ -153,8 +166,13 @@ class BatchedEvalCallback(BaseCallback):
         assert self._onnx_path is not None  # only called under this guard
         vn_path = Path(self.best_model_save_path + "_vecnorm.pkl")
         try:
+            # Load the freshly saved best_model.zip on CPU instead of deepcopying
+            # self.model.policy (which also clones Adam's GPU momentum buffers).
+            cpu_policy = type(self.model).load(
+                str(Path(self.best_model_save_path) / "best_model"), device="cpu"
+            ).policy
             export_to_onnx(
-                copy.deepcopy(self.model.policy),
+                cpu_policy,
                 self._onnx_path,
                 vecnorm_path=vn_path if vn_path.exists() else None,
             )

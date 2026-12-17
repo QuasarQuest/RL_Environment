@@ -63,6 +63,10 @@ class PeriodicPlotCallback(BaseCallback):
 
     # ── hooks ───────────────────────────────────────────────────────────────────
 
+    def _on_training_start(self) -> None:
+        # On resume, schedule plots relative to where this learn() call starts.
+        self._last = self.num_timesteps
+
     def _on_step(self) -> bool:
         if self.plot_freq <= 0:
             return True
